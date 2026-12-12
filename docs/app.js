@@ -242,7 +242,7 @@ Alpine.store('iplLab', {
       const conn = await db.connect();
 
       // BUG-02: Register remote Parquet file in DuckDB virtual filesystem
-      await this.db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+      await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
 
       // Also create a convenience view
       await conn.query(`
