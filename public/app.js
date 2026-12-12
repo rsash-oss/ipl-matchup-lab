@@ -350,9 +350,9 @@ Alpine.store('iplLab', {
     ]);
 
     const payload = {
-      batters: batters.rows.map(r => r[0]),
-      bowlers: bowlers.rows.map(r => r[0]),
-      seasons: seasons.rows.map(r => r[0]),
+      batters: batters.rows.map(r => r.name),
+      bowlers: bowlers.rows.map(r => r.name),
+      seasons: seasons.rows.map(r => r.name),
     };
 
     this.playersCache = { data: payload, expiry: Date.now() + PLAYERS_TTL };
