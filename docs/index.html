@@ -12,7 +12,10 @@
     <!-- Chart.js (charts) -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 
-    <!-- Alpine.js (reactivity) -->
+    <!-- Alpine.js (reactivity) - defer auto-start -->
+    <script>
+      window.deferLoadingAlpine = true;
+    </script>
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
 
     <!-- DuckDB WASM (Option A) - MVP bundle, pinned to @1.29.0 -->
@@ -23,6 +26,13 @@
 
     <!-- App logic -->
     <script defer src="app.js"></script>
+
+    <!-- Initialize Alpine after component registration -->
+    <script>
+      document.addEventListener('DOMContentLoaded', () => {
+        Alpine.start();
+      });
+    </script>
 
     <!-- Service Worker registration -->
     <script>
