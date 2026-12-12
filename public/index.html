@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>IPL Matchup Lab</title>
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css"
+    />
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <main class="container" x-data="matchupLab">
+      <nav>
+        <ul>
+          <li><strong>IPL Matchup Lab</strong></li>
+        </ul>
+        <ul>
+          <li><small>TigZig &middot; ball_by_ball_ipl</small></li>
+        </ul>
+      </nav>
+
+      <header>
+        <hgroup>
+          <h1>Matchup analytics</h1>
+          <p>
+            Batter vs bowler, phase splits, season trends, and batter/bowler
+            records against each opponent.
+          </p>
+        </hgroup>
+      </header>
+
+      <article>
+        <form @submit.prevent="run">
+          <div class="grid">
+            <label>
+              Batter
+              <select x-model="batter" :disabled="loadingPlayers">
+                <option value="">— Select batter —</option>
+                <template x-for="name in players.batters" :key="name">
+                  <option :value="name" x-text="name"></option>
+                </template>
+              </select>
+            </label>
+
+            <label>
+              Bowler
+              <select x-model="bowler" :disabled="loadingPlayers">
+                <option value="">— Select bowler —</option>
+                <template x-for="name in players.bowlers" :key="name">
+                  <option :value="name" x-text="name"></option>
+                </template>
+              </select>
+            </label>
+          </div>
+
+          <div class="grid">
+            <label>
+              Analysis
+              <select x-model="analysis">
+                <template x-for="item in analyses" :key="item.value">
+                  <option :value="item.value" x-text="item.label"></option>
+                </template>
+              </select>
+            </label>
+
+            <label>
+              Season
+              <select x-model="season">
+                <option value="">All seasons</option>
+                <template x-for="s in players.seasons" :key="s">
+                  <option :value="s" x-text="s"></option>
+                </template>
+              </select>
+            </label>
+          </div>
+
+          <button type="submit" :aria-busy="loading" :disabled="loading">
+            <span x-show="!loading">Analyze</span>
+            <span x-show="loading" x-cloak>Querying TigZig…</span>
+          </button>
+          <small x-show="loadingPlayers" x-cloak>Loading players…</small>
+        </form>
+
+        <p x-show="error" x-cloak role="alert" class="error-box">
+          <strong>Error:</strong> <span x-text="error"></span>
+        </p>
+      </article>
+
+      <template x-if="result">
+        <article>
+          <header>
+            <h2 x-text="resultTitle"></h2>
+            <p x-text="resultSubtitle"></p>
+          </header>
+
+          <template x-if="!hasData">
+            <p><em>No data for this selection.</em></p>
+          </template>
+
+          <template x-if="hasData">
+            <div>
+              <figure>
+                <canvas x-ref="chartCanvas" height="260"></canvas>
+              </figure>
+
+              <div class="table-wrap">
+                <table role="grid">
+                  <thead>
+                    <tr>
+                      <template x-for="col in result.columns" :key="col">
+                        <th scope="col" x-text="prettyHeader(col)"></th>
+                      </template>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <template x-for="(row, idx) in result.rows" :key="idx">
+                      <tr>
+                        <template x-for="col in result.columns" :key="col">
+                          <td x-text="formatValue(row[col])"></td>
+                        </template>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </template>
+
+          <footer>
+            <small>
+              Runs are runs off the bat. Balls, strike rate and economy use
+              legal deliveries only (wides and no-balls excluded). Bowler runs
+              conceded include wides and no-balls; bowler wickets exclude run
+              outs. Batter dismissals include all dismissal types credited to
+              the selected batter.
+            </small>
+          </footer>
+        </article>
+      </template>
+    </main>
+  </body>
+</html>

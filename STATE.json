@@ -1,0 +1,12 @@
+{
+  "slug": "ipl-matchup-lab",
+  "phase": "engineering",
+  "assigned_role": "builder",
+  "status": "building",
+  "next_step": "github_push",
+  "created_at": "2026-12-11T00:00:00Z",
+  "github_repo": null,
+  "selected_option": "Option 1",
+  "pre_build_validation": "complete_with_findings",
+  "pre_build_validation_report": "PREBUILD_VALIDATION.md"
+}
