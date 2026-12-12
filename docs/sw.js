@@ -58,6 +58,25 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // NETWORK-FIRST for app.js (always fetch fresh code, fallback to cache)
+  if (url.pathname === '/app.js') {
+    event.respondWith(
+      fetch(event.request).then((response) => {
+        if (response.ok) {
+          const responseClone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => {
+            cache.put(event.request, responseClone);
+          });
+        }
+        return response;
+      }).catch(() => {
+        // Fallback to cached version if network is unavailable
+        return caches.match(event.request);
+      })
+    );
+    return;
+  }
+
   // Cache-first for static assets and CDN resources
   event.respondWith(
     caches.match(event.request).then((cached) => {

@@ -241,6 +241,11 @@ Alpine.store('iplLab', {
       // Create connection
       const conn = await db.connect();
 
+      // Null-safety guard: ensure DuckDB instance is valid before registering file URL
+      if (!db) {
+        throw new Error('DuckDB instance is null - instantiation failed');
+      }
+
       // BUG-02: Register remote Parquet file in DuckDB virtual filesystem
       await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
 
