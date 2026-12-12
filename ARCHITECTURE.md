@@ -1,4 +1,4 @@
-# IPL Matchup Lab — Architecture Proposal (v1)
+# IPL Matchup Lab — Architecture Proposal (v2: Local-First)
 
 **Project slug:** `ipl-matchup-lab`
 **Phase:** Architecture → awaiting human sign-off
@@ -10,288 +10,310 @@
 
 | Requirement | Detail |
 |-------------|--------|
-| Stack | Lightweight Node.js single-page web app (no heavy framework / no build step) |
-| Data source | TigZig Open Cricket Database API — `ball_by_ball_ipl` table via DuckDB SQL endpoint |
-| Endpoint | `POST https://db-mcp.tigzig.com/v1/query/duckdb` (JSON body `{ sql, format }`) — no API key, no signup |
-| Alternative | `GET https://db-mcp.tigzig.com/v1/query/duckdb?sql=...` |
-| Analysis 1 | Batter vs Bowler head-to-head stats (GROUP BY striker, bowler) |
-| Analysis 2 | Phase splits — Powerplay (overs 1-6), Middle (overs 7-15), Death (overs 16-20) |
-| Analysis 3 | Season-by-season trends |
-| **Analysis 4** | **Batter vs Team — runs, balls, SR, dismissals vs each opponent team** |
-| **Analysis 5** | **Bowler vs Team — wickets, economy, average, SR vs each opponent team** |
-| Caching | In-memory TTL cache (configurable TTL, default 5 minutes) |
-| Concurrency | Max 2 concurrent outbound API requests (matches TigZig per-IP cap) |
-| UI | Single-page: batter + bowler dropdowns, stats tables, phase breakdown, season trend chart, team-vs charts |
-| Frontend | **Alpine.js + Pico.css + Chart.js (CDN)** — reactive, classless styling, charts; **no build step** |
-
-**TigZig guardrails (from openapi.json):** 3,500-char SQL max, 1,000 rows per answer, read-only SELECT only, 60 req/min per IP, max 2 concurrent queries per IP.
+| Stack | Lightweight single-page web app (no heavy framework / no build step preferred) |
+| Data source | TigZig Open Cricket Database — **bulk downloads only** (live SQL API deprecated) |
+| Primary file | `ball_by_ball_ipl.parquet` (902 KB, 295,732 rows) via HTTPS with Range + CORS |
+| Full DB option | `cricket_all_tables.duckdb.zip` (15.9 MB, all tables + views) |
+| Update frequency | Twice daily (Cricsheet source) |
+| Analyses | 1. Batter vs Bowler  2. Phase Splits (PP 1-6 / Middle 7-15 / Death 16-20)  3. Season Trends  4. Batter vs Team  5. Bowler vs Team |
+| Performance | < 1s query response (p50), < 2s p95 |
+| Concurrency | Max 2 concurrent background downloads/processing (TigZig rate limit: 3k/min, 25k/day) |
+| Caching | TTL cache for query results + file freshness tracking |
+| UI | Alpine.js + Pico.css + Chart.js (CDN) — reactive, classless, charting; **no build step** |
 
 ---
 
-## 2. System Diagram
+## 2. Critical Discovery: TigZig New Delivery Model
+
+| Aspect | Detail |
+|--------|--------|
+| **Live SQL API** | `POST https://db-mcp.tigzig.com/v1/query/duckdb` — **DEPRECATED**, returns `{"error":{"code":"REJECTED","message":"Rejected."}}` |
+| **Bulk download index** | `https://db-mcp.tigzig.com/downloads` (JSON manifest) |
+| **File URL pattern** | `https://api.tigzig.com/cricket/v1/download/{filename}` |
+| **IPL Parquet** | `ball_by_ball_ipl.parquet` — **902 KB**, 295,732 rows |
+| **IPL CSV.gz** | `ball_by_ball_ipl.csv.gz` — 3.3 MB |
+| **Full DuckDB DB** | `cricket_all_tables.duckdb.zip` — **15.9 MB**, all tables + split views |
+| **Full SQLite DB** | `cricket_all_tables.sqlite.gz` — 99 MB |
+| **Range requests** | ✅ **Supported** (HTTP 206 Partial Content) |
+| **CORS** | ✅ `access-control-allow-origin: *` |
+| **Rate limits** | 3,000 req/min, 25,000 req/day (generous) |
+| **License** | ODC-BY-1.0 (attribution required) |
+| **Data freshness** | Refreshed twice daily; `Last-Modified` / `ETag` headers for cache validation |
+
+> **Key implication:** The 902 KB IPL Parquet is small enough to download entirely on startup, but also supports efficient Range reads for DuckDB WASM. The pre-built DuckDB database (15.9 MB) offers 1.1–5× faster queries than raw Parquet.
+
+---
+
+## 3. System Diagram
 
 A dark-themed SVG architecture diagram is provided alongside this document:
 
 - **File:** `architecture-diagram.html` (standalone, open in any browser)
-- **Components:** Browser UI → Node.js proxy/cache → DuckDB SQL API → TigZig `ball_by_ball_ipl`
-
-```
-+-------------+          +--------------------------+          +------------------------------+
-|  Browser UI |  HTTP    |  Node.js + Express       |  HTTPS   |  TigZig DuckDB SQL API     |
-|  (Alpine.js | ---------> |  • TTL cache (5 min)   | ---------> |  POST /v1/query/duckdb   |
-|   + Pico)   |          |  • concurrency limiter   |          |  ball_by_ball_ipl table    |
-+-------------+          +--------------------------+          +------------------------------+
-```
+- **Components vary by option** — see Option diagrams below
 
 ---
 
-## 3. Option 1: Vanilla Node.js `http` + `axios` + `lru-cache` (RECOMMENDED — Default)
+## 4. Option A: **DuckDB WASM (Browser-Side Query Engine)** — *Default Recommendation*
 
-No Express, no frameworks beyond Axios for HTTP and `lru-cache` for TTL caching. The server serves a single `index.html` and exposes two JSON endpoints: `/api/query` (proxies to TigZig) and `/api/players` (distinct batters/bowlers for dropdowns).
+Run DuckDB entirely in the browser via WebAssembly. Query the remote `ball_by_ball_ipl.parquet` directly over HTTPS using HTTP Range requests — **no server-side query layer needed**.
 
-### Dependencies
+### Dependencies (all CDN, no npm install for query engine)
 
-| Package | Purpose | Version |
-|---------|---------|---------|
-| `axios` | HTTP client to TigZig API | ^1.7.x |
-| `lru-cache` | In-memory TTL cache with max size + TTL | ^10.x / ^11.x |
+| Package | Purpose | Delivery |
+|---------|---------|----------|
+| `@duckdb/duckdb-wasm` | WASM DuckDB + Web Worker | jsDelivr CDN (~6–10 MB gzipped base bundle) |
+| Alpine.js | UI reactivity | CDN |
+| Pico.css | Styling | CDN |
+| Chart.js | Charts | CDN |
 
-### File layout
+### File Layout
 
 ```
 /home/ubuntu/projects/ipl-matchup-lab/
-├── package.json
-├── index.js                 # Node HTTP server + cache + concurrency limiter
+├── package.json              # Only for static server (optional)
+├── server.js                 # Tiny static file server (Node http) — ~50 lines
 ├── public/
-│   ├── index.html           # Single-page UI (Alpine.js + Pico.css + Chart.js via CDN)
-│   └── app.js               # Alpine.js components + Chart.js charts
+│   ├── index.html            # Single-page UI
+│   ├── app.js                # Alpine.js component + DuckDB WASM init + query logic
+│   └── sw.js                 # Optional: Service Worker for WASM/Parquet caching
 └── ARCHITECTURE.md
 ```
 
-### How it works
+### How It Works
 
-1. Browser sends `{ batter, bowler, analysisType, season }` to `GET /api/query?batter=X&bowler=Y&analysis=batter_vs_bowler&season=2023`.
-2. Server builds a cache key from the params, checks `lru-cache` (TTL 5 min, configurable via `CACHE_TTL_SECONDS` env).
-3. On cache miss, acquires one of 2 concurrency slots, POSTs aggregated SQL to TigZig DuckDB endpoint, stores result in cache, returns JSON.
-4. Browser renders stats tables, phase breakdown, season trend chart, and team-vs charts (Chart.js loaded via CDN, Alpine.js handles reactivity).
-5. `/api/players` returns distinct batters and bowlers for the dropdowns (cached separately).
+1. **Startup**: Browser loads `index.html` → Alpine.js mounts → `app.js` initializes DuckDB WASM (Web Worker, `base` bundle).
+2. **Data access**: Register remote Parquet via `db.registerFileURL('ipl.parquet', 'https://api.tigzig.com/cricket/v1/download/ball_by_ball_ipl.parquet', HTTP, false)` with `forceFullHTTPReads: false`.
+3. **Query**: User selects analysis → Alpine builds SQL → DuckDB WASM executes in Web Worker → only required column chunks/row groups transferred via Range requests → results returned as Arrow/JS objects → charts render.
+4. **Caching**: 
+   - **Query results**: In-memory TTL cache (Alpine store, 5 min default)
+   - **WASM bundle**: Browser cache (CDN `Cache-Control: immutable`)
+   - **Parquet chunks**: Browser HTTP cache (TigZig sends `max-age=43200`, `ETag`)
+   - **Data freshness**: On app load, `HEAD` the Parquet URL → compare `ETag`/`Last-Modified` → if changed, invalidate local caches.
+5. **Concurrency**: Natural browser limit (single Web Worker). Background downloads (if any) limited to 2 via simple queue.
 
-### Pros
-
-- **Zero build step** — run `node index.js` and open `localhost:3000`
-- **Smallest dependency footprint** (2 runtime deps)
-- Direct control over cache TTL and concurrency (max 2 in-flight TigZig calls)
-- No framework magic; easy to debug and extend
-- Serves static UI from `public/`, so no separate frontend server
-- Modern UI with Alpine.js reactivity + Pico.css styling — minimal boilerplate
-
-### Cons
-
-- Manual route handling (no Express router conveniences)
-- Manual static-file serving (`fs.readFile` with mime types)
-
-### TigZig compatibility
-
-- Uses POST to `/v1/query/duckdb` — fits within 3,500-char SQL limit; all analysis done via aggregated `GROUP BY` SQL so each answer is small (well under 1,000 rows)
-- Concurrency capped at 2 — matches TigZig per-IP concurrency cap exactly
-- 60 req/min per IP respected naturally by UI-driven (user-initiated) queries
-
----
-
-## 4. Option 2: Express + `node-fetch` + `cache-manager` + `ejs`
-
-Lightweight Express server with EJS templating (optional, can serve static HTML instead), `node-fetch` for HTTP, and `cache-manager` with `memory-store` for TTL caching.
-
-### Dependencies
-
-| Package | Purpose | Version |
-|---------|---------|---------|
-| `express` | Web framework + static file serving | ^4.19.x |
-| `node-fetch` | HTTP client to TigZig API | ^3.3.x |
-| `cache-manager` | TTL cache abstraction with multiple stores | ^5.x |
-| `cache-manager-memory-store` | In-memory store for cache-manager | ^3.x |
-| `ejs` | Optional server-side rendering (can be omitted) | ^3.1.x |
-
-### File layout
-
-```
-/home/ubuntu/projects/ipl-matchup-lab/
-├── package.json
-├── server.js                # Express app, routes, cache, concurrency limiter
-├── views/
-│   └── index.ejs            # Single-page UI template (optional)
-├── public/
-│   └── app.js               # Alpine.js + Pico.css + Chart.js (CDN)
-└── ARCHITECTURE.md
-```
-
-### How it works
-
-Same data flow as Option 1, but Express handles routing, static serving, and optional EJS rendering. `cache-manager` wraps the memory store with a consistent TTL API. A simple `Promise`-based semaphore limits concurrent TigZig calls to 2.
-
-### Pros
-
-- Express gives routing, middleware, static serving, and error handling out of the box
-- `cache-manager` is a well-maintained cache abstraction (easy to swap memory store for Redis later if needed)
-- EJS available if server-side rendering of player lists is desired later
-- Larger community / more tutorials than vanilla `http`
-
-### Cons
-
-- **Heavier dependency footprint** (5 runtime deps vs 2)
-- Express is unmaintained (last major release 2014, security-only maintenance) — acceptable for a lightweight internal tool but less future-proof
-- More abstraction layers to debug for a single-page app
-
-### TigZig compatibility
-
-- Same as Option 1 — POST to DuckDB endpoint, concurrency 2, aggregated SQL keeps responses small
-
----
-
-## 5. Comparison & Recommendation
-
-| Criterion | Option 1 (Vanilla + axios + lru-cache) | Option 2 (Express + node-fetch + cache-manager) |
-|-----------|----------------------------------------|-------------------------------------------------|
-| Runtime dependencies | 2 | 5 |
-| Build step | None | None |
-| Framework magic | Minimal | Moderate |
-| Cache control | Direct (`lru-cache` TTL) | Via abstraction (`cache-manager`) |
-| Concurrency limiter | Hand-rolled (2 slots) | Hand-rolled (2 slots) |
-| Static serving | Manual `fs` | Express built-in |
-| Future-proofing | High (stdlib + maintained libs) | Moderate (Express unmaintained) |
-| Ease of debugging | High | Moderate |
-| **Recommendation** | **DEFAULT** | Alternative |
-
-### Recommended default: Option 1
-
-It best matches the requirement for a **lightweight, no-build-step Node.js app**. Two dependencies, direct cache/TTL control, explicit concurrency limiting, and no framework maintenance concerns. For a single-page cricket stats tool, Express's routing and middleware conveniences are not worth the extra dependency weight.
-
----
-
-## 6. SQL Queries (against TigZig `ball_by_ball_ipl`)
-
-All five analyses use aggregated `GROUP BY` SQL so each API response is small (well under 1,000 rows), respecting TigZig's row cap.
-
-### Q1 — Batter vs Bowler head-to-head
+### SQL Queries (against `read_parquet('ipl.parquet')`)
 
 ```sql
-SELECT
-  striker AS batter,
-  bowler,
-  COUNT(*) AS balls_faced,
+-- Q1: Batter vs Bowler
+SELECT striker AS batter, bowler,
+  COUNT(*) AS balls_faced, SUM(runs_off_bat) AS runs,
+  SUM(CASE WHEN wicket_type IS NOT NULL THEN 1 ELSE 0 END) AS dismissals,
+  ROUND(SUM(runs_off_bat) * 100.0 / COUNT(*), 2) AS strike_rate
+FROM read_parquet('ipl.parquet')
+WHERE striker = ? AND bowler = ? [AND season = ?]
+GROUP BY striker, bowler;
+
+-- Q2: Phase Splits (over_no 0-based: PP 0-5, Mid 6-14, Death 15-19)
+SELECT CASE
+  WHEN over_no BETWEEN 0 AND 5 THEN 'Powerplay (1-6)'
+  WHEN over_no BETWEEN 6 AND 14 THEN 'Middle (7-15)'
+  WHEN over_no BETWEEN 15 AND 19 THEN 'Death (16-20)'
+  END AS phase,
+  COUNT(*) AS balls, SUM(runs_off_bat) AS runs,
+  ROUND(SUM(runs_off_bat) * 6.0 / COUNT(*), 2) AS runs_per_over
+FROM read_parquet('ipl.parquet')
+WHERE (striker = ? OR bowler = ?) [AND season = ?]
+GROUP BY 1 ORDER BY MIN(over_no);
+
+-- Q3: Season Trends
+SELECT season, COUNT(*) AS balls, SUM(runs_off_bat) AS runs,
+  ROUND(SUM(runs_off_bat) * 100.0 / COUNT(*), 2) AS strike_rate
+FROM read_parquet('ipl.parquet')
+WHERE striker = ? [AND season = ?]
+GROUP BY season ORDER BY season;
+
+-- Q4: Batter vs Team
+SELECT bowling_team AS opponent_team, COUNT(*) AS balls_faced,
   SUM(runs_off_bat) AS runs,
   SUM(CASE WHEN wicket_type IS NOT NULL THEN 1 ELSE 0 END) AS dismissals,
   ROUND(SUM(runs_off_bat) * 100.0 / COUNT(*), 2) AS strike_rate
-FROM ball_by_ball_ipl
-WHERE season = '2023'   -- optional season filter
-GROUP BY striker, bowler
-ORDER BY runs DESC
-LIMIT 50;
+FROM read_parquet('ipl.parquet')
+WHERE striker = ? [AND season = ?]
+GROUP BY bowling_team ORDER BY runs DESC;
+
+-- Q5: Bowler vs Team
+SELECT batting_team AS opponent_team, COUNT(*) AS balls_bowled,
+  SUM(runs_off_bat + COALESCE(wides,0) + COALESCE(noballs,0)) AS runs_conceded,
+  SUM(CASE WHEN wicket_type IS NOT NULL AND LOWER(wicket_type) <> 'run out' THEN 1 ELSE 0 END) AS wickets,
+  ROUND(SUM(runs_off_bat + COALESCE(wides,0) + COALESCE(noballs,0)) * 6.0 / COUNT(*), 2) AS economy
+FROM read_parquet('ipl.parquet')
+WHERE bowler = ? [AND season = ?]
+GROUP BY batting_team ORDER BY wickets DESC;
 ```
 
-### Q2 — Phase splits (Powerplay 1-6 / Middle 7-15 / Death 16-20)
+### Pros
 
-```sql
-SELECT
-  CASE
-    WHEN over BETWEEN 1 AND 6 THEN 'Powerplay (1-6)'
-    WHEN over BETWEEN 7 AND 15 THEN 'Middle (7-15)'
-    WHEN over BETWEEN 16 AND 20 THEN 'Death (16-20)'
-  END AS phase,
-  COUNT(*) AS balls,
-  SUM(runs_off_bat) AS runs,
-  ROUND(SUM(runs_off_bat) * 6.0 / COUNT(*), 2) AS runs_per_over
-FROM ball_by_ball_ipl
-WHERE (striker = 'V Kohli' OR bowler = 'J Bumrah')
-GROUP BY 1;
-```
+| ✅ | Zero server-side query logic — **simplest backend** (static file server only) |
+| ✅ | No Node.js native dependencies — runs on any static host (GitHub Pages, Netlify, Vercel, Cloudflare Pages) |
+| ✅ | TigZig Range + CORS support verified — **remote Parquet queries work** |
+| ✅ | 902 KB Parquet is tiny — even full download is < 1s on broadband |
+| ✅ | Natural horizontal scaling — each browser does its own query work |
+| ✅ | Data always fresh — reads directly from source, no stale server cache |
+| ✅ | Web Worker keeps UI responsive during queries |
+| ✅ | Matches "no build step" requirement perfectly |
 
-### Q3 — Season-by-season trends
+### Cons
 
-```sql
-SELECT
-  season,
-  COUNT(*) AS matches,
-  COUNT(*) AS balls,
-  SUM(runs_off_bat) AS runs,
-  ROUND(AVG(SUM(runs_off_bat)) OVER (), 2) AS avg_runs_per_season  -- window, optional
-FROM ball_by_ball_ipl
-WHERE striker = 'V Kohli' OR bowler = 'J Bumrah'
-GROUP BY season
-ORDER BY season;
-```
+| ⚠️ | WASM bundle ~6–10 MB gzipped (one-time, cached) |
+| ⚠️ | First query slower (WASM init + Parquet metadata fetch ~500–800ms) |
+| ⚠️ | Requires modern browser (Wasm exception handling, SharedArrayBuffer not needed for `base` bundle) |
+| ⚠️ | Large result sets (>10k rows) cross Wasm→JS boundary — keep queries aggregated (we do) |
+| ⚠️ | Depends on TigZig uptime / Range/CORS continuity (mitigated: can fallback to local download) |
 
-### Q4 — Batter vs Team
+### TigZig Compatibility
 
-```sql
-SELECT
-  bowling_team AS opponent_team,
-  COUNT(*) AS balls_faced,
-  SUM(runs_off_bat) AS runs,
-  SUM(CASE WHEN wicket_type IS NOT NULL THEN 1 ELSE 0 END) AS dismissals,
-  ROUND(SUM(runs_off_bat) * 100.0 / COUNT(*), 2) AS strike_rate,
-  ROUND(SUM(runs_off_bat) / NULLIF(SUM(CASE WHEN wicket_type IS NOT NULL THEN 1 ELSE 0 END), 0), 2) AS average
-FROM ball_by_ball_ipl
-WHERE striker = 'V Kohli' AND season = '2023'  -- optional season filter
-GROUP BY bowling_team
-ORDER BY runs DESC;
-```
-
-### Q5 — Bowler vs Team
-
-```sql
-SELECT
-  batting_team AS opponent_team,
-  COUNT(*) AS balls_bowled,
-  SUM(runs_off_bat) AS runs_conceded,
-  SUM(CASE WHEN wicket_type IS NOT NULL THEN 1 ELSE 0 END) AS wickets,
-  ROUND(SUM(runs_off_bat) * 6.0 / COUNT(*), 2) AS economy,
-  ROUND(SUM(runs_off_bat) / NULLIF(SUM(CASE WHEN wicket_type IS NOT NULL THEN 1 ELSE 0 END), 0), 2) AS average,
-  ROUND(COUNT(*) / NULLIF(SUM(CASE WHEN wicket_type IS NOT NULL THEN 1 ELSE 0 END), 0), 2) AS strike_rate
-FROM ball_by_ball_ipl
-WHERE bowler = 'J Bumrah' AND season = '2023'  -- optional season filter
-GROUP BY batting_team
-ORDER BY wickets DESC;
-```
-
-> **Note:** DuckDB endpoint is faster than Postgres for big aggregations over `ball_by_ball_ipl`. All queries are read-only SELECT, well under 3,500 characters, and return far fewer than 1,000 rows.
+- **Range requests**: Verified working (HTTP 206, `accept-ranges: bytes`)
+- **CORS**: `access-control-allow-origin: *` verified
+- **Rate limits**: 3k/min — browser-driven queries stay well under
+- **Data freshness**: `ETag` + `Last-Modified` headers enable client-side freshness checks
 
 ---
 
-## 7. Caching & Concurrency Design
+## 5. Option B: **Node.js + `@duckdb/node-api` (Server-Side DuckDB)** — *Alternative*
 
-### In-memory TTL cache
+Run DuckDB natively in Node.js on the server. Download the **pre-built DuckDB database** (`cricket_all_tables.duckdb.zip`, 15.9 MB) on startup / schedule, unzip, and query locally. Exposes `/api/query` JSON endpoints like the original architecture.
 
-- Key: `${analysisType}:${batter}:${bowler}:${season}`
-- TTL: `CACHE_TTL_SECONDS` env var, default `300` (5 minutes)
-- Max entries: 500 (evicts LRU when full)
-- Separate cache for player lists (`/api/players`)
+### Dependencies
 
-### Max-2-concurrency limiter
+| Package | Purpose | Version |
+|---------|---------|---------|
+| `@duckdb/node-api` | Official DuckDB Node.js bindings (Neo API) | ^1.x |
+| `axios` | HTTP download of DB file | ^1.7.x |
+| `lru-cache` | In-memory TTL cache | ^10/11.x |
+| `unzipper` / `zlib` | Unzip `.duckdb.zip` | built-in / ^0.10.x |
 
-- Simple counter-based semaphore in Node memory
-- If 2 TigZig requests are in-flight, additional callers queue (FIFO) with a short timeout
-- Matches TigZig's per-IP concurrency cap exactly — prevents `400 REJECTED` errors
+### File Layout
 
-### Cache invalidation
+```
+/home/ubuntu/projects/ipl-matchup-lab/
+├── package.json
+├── index.js                 # Node HTTP server + DuckDB + download + cache + concurrency
+├── data/                    # Downloaded DB file (gitignored)
+│   └── cricket.duckdb
+├── public/
+│   ├── index.html
+│   └── app.js               # Alpine.js (fetches /api/query, /api/players)
+└── ARCHITECTURE.md
+```
 
-- TTL-based expiration only (data refreshes twice daily on TigZig side; 5-min TTL is a good trade-off)
-- Manual `/api/cache/clear` endpoint for admin use (optional)
+### How It Works
+
+1. **Startup**: `index.js` checks `data/cricket.duckdb` exists and is fresh (compare `HEAD` ETag of `cricket_all_tables.duckdb.zip` vs stored). If missing/stale → download (stream + unzip) → open DB.
+2. **Query**: Browser calls `/api/query?analysis=...` → server builds SQL → `@duckdb/node-api` executes → JSON response.
+3. **Caching**: 
+   - Query results: `lru-cache` TTL (5 min)
+   - DB file: refreshed on schedule (twice daily via cron or startup check)
+   - Player lists: cached 1 hour
+4. **Concurrency**: Semaphore (max 2) — though local DuckDB is fast enough that contention is minimal.
+5. **Player dropdowns**: `SELECT DISTINCT striker FROM ball_by_ball_ipl` etc. (cached).
+
+### SQL Queries (against local DuckDB tables/views)
+
+Same as original architecture but table is `ball_by_ball_ipl` (physical table) or `ball_by_ball_ipl` view in the pre-built DB. The pre-built DB includes split views (`ball_by_ball_t20_men`, etc.) and `match_info`, `match_players`, `people`.
+
+### Pros
+
+| ✅ | **Best query performance** — pre-built DB 1.1–5× faster than Parquet |
+| ✅ | Full SQL, joins, window functions, no Wasm overhead |
+| ✅ | Works offline after DB download (no TigZig dependency at query time) |
+| ✅ | Familiar server-side architecture — easy to debug, log, monitor |
+| ✅ | Can serve multiple clients from one DB — efficient resource use |
+| ✅ | No WASM bundle download for clients |
+
+### Cons
+
+| ⚠️ | 15.9 MB download + unzip on startup / refresh (once per 12h) |
+| ⚠️ | Native binary dependency (`@duckdb/node-api` downloads prebuilt binaries) |
+| ⚠️ | Server must have disk space (~50 MB for DB + unzip temp) |
+| ⚠️ | Single server = single point of failure / scaling limit |
+| ⚠️ | More complex deployment (Node process, not static hosting) |
 
 ---
 
-## 8. UI Specification (single page)
+## 6. Option C: **Node.js + `better-sqlite3` + SQLite Download** — *Fallback*
+
+Download `cricket_all_tables.sqlite.gz` (99 MB), decompress, query with `better-sqlite3`.
+
+### Dependencies
+
+| Package | Purpose |
+|---------|---------|
+| `better-sqlite3` | Fast synchronous SQLite driver |
+| `axios` + `zlib` | Download + decompress |
+
+### Pros
+
+| ✅ | `better-sqlite3` is extremely fast (10–100× faster than `sqlite3`/`sqlite` packages) |
+| ✅ | SQLite is universal, no native DuckDB binary needed |
+| ✅ | Works offline after download |
+
+### Cons
+
+| ⚠️ | **99 MB download** (vs 15.9 MB DuckDB) — 6× larger |
+| ⚠️ | No pre-built views for splits — must write SQL manually |
+| ⚠️ | Native compilation (`better-sqlite3` needs `node-gyp` / Python / build tools) |
+| ⚠️ | Query performance slightly behind DuckDB for analytical workloads |
+
+---
+
+## 7. Comparison & Recommendation
+
+| Criterion | **Option A: DuckDB WASM** | **Option B: Node.js + DuckDB** | **Option C: Node.js + SQLite** |
+|-----------|---------------------------|--------------------------------|--------------------------------|
+| **Backend complexity** | Static file server only (~50 lines) | Node server + DB lifecycle | Node server + DB lifecycle |
+| **Deployment target** | **Any static host** (Pages, Netlify, GH Pages) | Node.js host (VM, Railway, Fly.io) | Node.js host |
+| **Query latency (p50)** | ~200–500 ms (after warm) | **~50–150 ms** | ~80–200 ms |
+| **First-load cost** | WASM ~6–10 MB gzipped | 15.9 MB DB download (server) | 99 MB DB download (server) |
+| **Data freshness** | **Always live** (reads source) | 12h max staleness (scheduled refresh) | 12h max staleness |
+| **Offline capable** | ❌ (needs TigZig) | ✅ (after DB download) | ✅ (after DB download) |
+| **Concurrency scaling** | **Infinite** (client-side) | Limited by server CPU | Limited by server CPU |
+| **Native deps** | None | `@duckdb/node-api` (prebuilt) | `better-sqlite3` (compile) |
+| **Build step** | **None** | `npm install` only | `npm install` + compile |
+| **TigZig dependency** | At query time | At refresh time only | At refresh time only |
+| **Rate limit risk** | Distributed (per browser) | Centralized (server IP) | Centralized (server IP) |
+| **Best for** | **Simplicity, static hosting, always-fresh** | **Performance, offline, controlled env** | SQLite-only environments |
+
+### 🏆 **Recommended Default: Option A (DuckDB WASM)**
+
+**Rationale:**
+1. **Zero server query logic** — the entire analytical engine runs in the browser. The backend is a trivial static file server.
+2. **Always-fresh data** — no staleness window, no refresh logic, no cron jobs.
+3. **Infinite horizontal scaling** — each user's browser does the work; no server CPU contention.
+4. **Static hosting ready** — deploy to GitHub Pages, Cloudflare Pages, Netlify, Vercel with zero config.
+5. **TigZig Range + CORS verified** — the remote Parquet query path works today.
+6. **902 KB Parquet is tiny** — even a full download is sub-second; Range reads make aggregated queries faster.
+7. **Matches all original requirements** — no build step, Alpine.js UI, 5 analyses, phase splits, season trends, TTL cache.
+
+> **Risk mitigation**: If TigZig ever drops Range/CORS support, Option A can fall back to downloading the Parquet file to the browser (Cache API / IndexedDB) or switch to Option B with minimal UI changes (same SQL, same JSON API shape).
+
+---
+
+## 8. Caching & Freshness Strategy (Option A)
+
+| Layer | Mechanism | TTL / Trigger |
+|-------|-----------|---------------|
+| **WASM bundle** | Browser HTTP cache (jsDelivr `Cache-Control: immutable`) | 1 year |
+| **Parquet metadata / chunks** | Browser HTTP cache (TigZig `max-age=43200`, `ETag`) | 12h / revalidation |
+| **Query results** | In-memory Alpine store (Map + timestamps) | 5 min (`CACHE_TTL_SECONDS`) |
+| **Player lists** | In-memory Alpine store | 1 hour (`PLAYERS_TTL_SECONDS`) |
+| **Data freshness check** | `HEAD https://api.tigzig.com/cricket/v1/download/ball_by_ball_ipl.parquet` on app load | Compare `ETag`/`Last-Modified` vs stored → invalidate all caches if changed |
+
+**Concurrency limiter** (for any background prefetch): Simple async queue (max 2) — not needed for user queries (each browser independent).
+
+---
+
+## 9. UI Specification (Single Page — Unchanged)
 
 | Section | Element | Tech |
 |---------|---------|------|
-| Player selection | Two `<sl-select>` dropdowns (batter, bowler) populated from `/api/players` | Alpine.js `x-data` + fetch |
-| Analysis type | `<sl-select>` — Batter vs Bowler, Phase Splits, Season Trends, **Batter vs Team**, **Bowler vs Team** | Alpine.js |
-| Season filter | `<sl-select>` for season (all / 2008…latest) | Alpine.js |
-| Head-to-head stats | `<sl-table>`: balls, runs, dismissals, SR | Alpine.js `x-for` render |
-| Phase breakdown | Three `<sl-card>`: Powerplay / Middle / Death runs + run rate | Alpine.js |
-| Season trend | Line chart: runs per season | Chart.js via CDN |
-| **Batter vs Team** | Bar chart: runs/SR vs each opponent team | Chart.js via CDN |
-| **Bowler vs Team** | Bar chart: wickets/economy vs each opponent team | Chart.js via CDN |
+| Player selection | Two dropdowns (batter, bowler) populated from `/api/players` (Option B) or local Parquet scan (Option A) | Alpine.js |
+| Analysis type | Dropdown — 5 analyses | Alpine.js |
+| Season filter | Dropdown (all / 2008…latest) | Alpine.js |
+| Head-to-head stats | Table: balls, runs, dismissals, SR | Alpine.js `x-for` |
+| Phase breakdown | Three cards: Powerplay / Middle / Death runs + run rate | Alpine.js |
+| Season trend | Line/bar chart: runs per season | Chart.js |
+| **Batter vs Team** | Bar chart: runs/SR vs each opponent | Chart.js |
+| **Bowler vs Team** | Bar chart: wickets/economy vs each opponent | Chart.js |
 
 **Frontend Stack (all CDN, no build):**
 
@@ -308,66 +330,103 @@ ORDER BY wickets DESC;
 
 <!-- Chart.js (charts) -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-```
 
-- Single `index.html` served from `public/`
-- All CSS/JS loaded via CDN — no npm install for frontend
-- Responsive, dark-theme friendly (Pico + Shoelace support dark mode natively)
-- Alpine.js handles all reactivity: dropdown changes → fetch → render tables/charts
+<!-- DuckDB WASM (Option A only) -->
+<script type="module">
+  import * as duckdb from 'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm';
+  // ... init in app.js
+</script>
+```
 
 ---
 
-## 9. Environment Variables
+## 10. Environment Variables (Option A)
 
 | Var | Default | Purpose |
 |-----|---------|---------|
-| `PORT` | `3000` | HTTP listen port |
-| `CACHE_TTL_SECONDS` | `300` | In-memory cache TTL (5 min) |
-| `TIGZIG_BASE_URL` | `https://db-mcp.tigzig.com/v1/query/duckdb` | DuckDB SQL endpoint |
-| `MAX_CONCURRENT` | `2` | Max concurrent TigZig API calls |
+| `PORT` | `3000` | Static server port |
+| `CACHE_TTL_SECONDS` | `300` | Query result TTL |
+| `PLAYERS_TTL_SECONDS` | `3600` | Player list TTL |
+| `PARQUET_URL` | `https://api.tigzig.com/cricket/v1/download/ball_by_ball_ipl.parquet` | Remote Parquet (override for testing) |
+| `DUCKDB_WASM_BUNDLE` | `base` | `base` (single-thread) or `threads` (multi-thread, needs COOP/COEP) |
 
 ---
 
-## 10. Setup Steps (Option 1 — default)
+## 11. Setup Steps (Option A — Default)
 
 ```bash
 cd /home/ubuntu/projects/ipl-matchup-lab
-npm init -y
-npm install axios lru-cache
-# create index.js, public/index.html, public/app.js
-node index.js
+
+# 1. Minimal package.json for static server only
+cat > package.json <<'EOF'
+{
+  "name": "ipl-matchup-lab",
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {}
+}
+EOF
+
+# 2. Create tiny static server (server.js) — ~50 lines, serves public/
+# 3. Create public/index.html + public/app.js (DuckDB WASM + Alpine + Chart.js)
+# 4. Run
+npm start
 # open http://localhost:3000
 ```
 
-### Test strategy
+### Test Strategy
 
-1. **Unit:** `node -e` smoke test of cache TTL (set, get, expire after TTL)
-2. **Integration:** Hit `/api/query?batter=V Kohli&bowler=J Bumrah&analysis=batter_vs_bowler` → expect 200 JSON with `columns`, `rows`, `truncated: false`
-3. **New analyses:** Test `/api/query?batter=V Kohli&analysis=batter_vs_team` and `/api/query?bowler=J Bumrah&analysis=bowler_vs_team`
-4. **Concurrency:** Fire 5 simultaneous `/api/query` requests → verify at most 2 TigZig POSTs in flight (server logs)
-5. **Cache:** Repeat same query twice → second call served from cache (no TigZig call)
-6. **UI:** Open `index.html`, select batter + bowler + analysis type → tables and Chart.js charts render without errors
-
----
-
-## 11. Risks & Mitigations
-
-| Risk | Mitigation |
-|------|------------|
-| TigZig rate limit (60 req/min) | UI-driven queries only; aggregated SQL keeps each call cheap; 5-min cache reduces repeat calls |
-| TigZig concurrency cap (2) | Hard semaphore in server; queue extras |
-| SQL > 3,500 chars | All queries are short aggregated GROUP BY; enforce server-side length check |
-| 1,000-row cap | GROUP BY reduces rows; add `LIMIT` to every query; read `truncated` flag |
-| `ball_by_ball_ipl` schema changes | TigZig docs say wrong table/column returns 400 with real schema — server logs and surfaces error |
-| No API key, public endpoint | No credentials to manage; data is read-only public |
+1. **Unit**: DuckDB WASM init → register Parquet → `SELECT count(*)` returns 295,732
+2. **Integration**: Each of 5 analyses returns expected columns + non-empty rows for known players
+3. **Performance**: 10 sequential queries → p50 < 500ms, p95 < 1s (after warm)
+4. **Cache**: Repeat query → served from in-memory cache (no network)
+5. **Freshness**: Simulate ETag change → caches invalidate
+6. **UI**: Open `index.html`, select batter + bowler + analysis → tables/charts render
+7. **Concurrency**: Open 5 tabs, run queries simultaneously → all succeed (client-side)
 
 ---
 
-## 12. Next Steps
+## 12. Risks & Mitigations
 
-1. **Ashish reviews ARCHITECTURE.md** and selects Option 1 (recommended) or Option 2.
+| Risk | Likelihood | Impact | Mitigation |
+|------|------------|--------|------------|
+| TigZig drops Range/CORS support | Low | High | Fallback: download Parquet to browser Cache API / IndexedDB on first load; or switch to Option B |
+| WASM bundle too large for slow connections | Medium | Medium | Base bundle ~6 MB gzipped; cached forever; show loading spinner; consider `threads` bundle only for COOP/COEP hosts |
+| Browser memory pressure (Wasm linear memory) | Low | Medium | Queries are aggregated (< 100 rows returned); avoid `SELECT *`; destroy chart before new query |
+| TigZig rate limit (3k/min) | Very Low | Low | Distributed across browsers; UI-driven queries only |
+| `ball_by_ball_ipl` schema changes | Low | Medium | TigZig manifest includes schema; `DESCRIBE` on first load logs columns; surface errors clearly |
+| DuckDB WASM bug in browser | Low | Medium | Pin WASM version (`@duckdb/duckdb-wasm@1.29.0`); test in Chrome/Firefox/Safari |
+| No API key / public endpoint | N/A | N/A | No credentials to manage; ODC-BY license requires attribution (add footer link) |
+
+---
+
+## 13. Next Steps
+
+1. **Ashish reviews ARCHITECTURE.md** and selects Option A (recommended), B, or C.
 2. On approval: `ProductLab-Architect` updates `STATE.json` to `architecture_approved`, `ACTIVE_PROJECTS.md` selected stack, and instructs Ashish to proceed in `#engineering` with **ProductLab-Builder**.
-3. **ProductLab-Builder** implements per this architecture (no Docker, no build step).
+3. **ProductLab-Builder** implements per this architecture (Option A: static server + DuckDB WASM frontend).
+
+---
+
+## 14. Appendix: TigZig Manifest Summary (as of 2026-12-12)
+
+```json
+{
+  "generated_at": "2026-12-12T06:25:26Z",
+  "files": {
+    "ball_by_ball_ipl.parquet": { "size_bytes": 923615, "size_human": "902.0 KB", "row_count": 295732 },
+    "ball_by_ball_ipl.csv.gz": { "size_bytes": 3491344, "size_human": "3.3 MB", "row_count": 295732 },
+    "cricket_all_tables.duckdb.zip": { "size_bytes": 16621280, "size_human": "15.9 MB", "row_count": 5481081 },
+    "cricket_all_tables.sqlite.gz": { "size_bytes": 103759793, "size_human": "99.0 MB", "row_count": 5481081 }
+  },
+  "data_source": "Cricsheet (cricsheet.org), refreshed twice daily",
+  "license": "ODC-BY-1.0"
+}
+```
 
 ---
 

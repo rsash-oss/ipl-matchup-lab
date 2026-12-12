@@ -4,13 +4,40 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>IPL Matchup Lab</title>
-    <link
-      rel="stylesheet"
-      href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css"
-    />
+
+    <!-- Pico.css (classless, dark-mode ready) -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css" />
+
+    <!-- Chart.js (charts) -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+
+    <!-- Alpine.js (reactivity) -->
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+
+    <!-- DuckDB WASM (Option A) - MVP bundle, pinned to @1.29.0 -->
+    <script type="module">
+      import * as duckdb from 'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm';
+      window.duckdb = duckdb;
+    </script>
+
+    <!-- App logic -->
     <script defer src="/app.js"></script>
+
+    <!-- Service Worker registration -->
+    <script>
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      }
+    </script>
+
+    <!-- UX-01: Graceful degradation when JavaScript is disabled -->
+    <noscript>
+      <div style="padding: 2rem; text-align: center; background: #d97706; color: #fff;">
+        <strong>JavaScript is required.</strong> IPL Matchup Lab needs JavaScript enabled
+        to load player data, run queries, and display charts. Please enable JavaScript
+        in your browser and refresh this page.
+      </div>
+    </noscript>
   </head>
   <body>
     <main class="container" x-data="matchupLab">
@@ -19,7 +46,7 @@
           <li><strong>IPL Matchup Lab</strong></li>
         </ul>
         <ul>
-          <li><small>TigZig &middot; ball_by_ball_ipl</small></li>
+          <li><small>TigZig &middot; ball_by_ball_ipl.parquet &middot; DuckDB WASM</small></li>
         </ul>
       </nav>
 
@@ -38,7 +65,7 @@
           <div class="grid">
             <label>
               Batter
-              <select x-model="batter" :disabled="loadingPlayers">
+              <select x-model="batter" :disabled="loading || loadingPlayers || initializing">
                 <option value="">— Select batter —</option>
                 <template x-for="name in players.batters" :key="name">
                   <option :value="name" x-text="name"></option>
@@ -48,7 +75,7 @@
 
             <label>
               Bowler
-              <select x-model="bowler" :disabled="loadingPlayers">
+              <select x-model="bowler" :disabled="loading || loadingPlayers || initializing">
                 <option value="">— Select bowler —</option>
                 <template x-for="name in players.bowlers" :key="name">
                   <option :value="name" x-text="name"></option>
@@ -60,7 +87,7 @@
           <div class="grid">
             <label>
               Analysis
-              <select x-model="analysis">
+              <select x-model="analysis" :disabled="loading">
                 <template x-for="item in analyses" :key="item.value">
                   <option :value="item.value" x-text="item.label"></option>
                 </template>
@@ -69,7 +96,7 @@
 
             <label>
               Season
-              <select x-model="season">
+              <select x-model="season" :disabled="loading">
                 <option value="">All seasons</option>
                 <template x-for="s in players.seasons" :key="s">
                   <option :value="s" x-text="s"></option>
@@ -78,11 +105,13 @@
             </label>
           </div>
 
-          <button type="submit" :aria-busy="loading" :disabled="loading">
-            <span x-show="!loading">Analyze</span>
-            <span x-show="loading" x-cloak>Querying TigZig…</span>
+          <button type="submit" :aria-busy="loading" :disabled="loading || initializing">
+            <span x-show="!loading && !initializing">Analyze</span>
+            <span x-show="loading" x-cloak>Querying…</span>
+            <span x-show="initializing" x-cloak>Initializing DuckDB…</span>
           </button>
           <small x-show="loadingPlayers" x-cloak>Loading players…</small>
+          <small x-show="initializing && !loadingPlayers" x-cloak>Initializing database…</small>
         </form>
 
         <p x-show="error" x-cloak role="alert" class="error-box">
@@ -106,7 +135,6 @@
               <figure>
                 <canvas x-ref="chartCanvas" height="260"></canvas>
               </figure>
-
               <div class="table-wrap">
                 <table role="grid">
                   <thead>
