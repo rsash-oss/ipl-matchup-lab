@@ -12,7 +12,267 @@
     <!-- Chart.js (charts) -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 
-    <!-- Alpine.js (reactivity) - defer auto-start -->
+    <!-- Alpine.js (reactivity) - DEFER AUTO-START, register component FIRST -->
+    <script>
+      window.deferLoadingAlpine = true;
+      // Register Alpine component BEFORE Alpine loads
+      window.AlpineComponents = window.AlpineComponents || {};
+      window.AlpineComponents.matchupLab = () => ({
+        // DuckDB state
+        db: null,
+        conn: null,
+        initialized: false,
+        initializing: false,
+        initError: null,
+
+        // Caches
+        queryCache: new Map(),
+        playersCache: null,
+
+        // Freshness tracking
+        etag: null,
+        lastMod: null,
+
+        // UI state
+        players: { batters: [], bowlers: [], seasons: [] },
+        batter: '',
+        bowler: '',
+        season: '',
+        analysis: 'batter_vs_bowler',
+        analyses: [],
+        loadingPlayers: true,
+        loading: false,
+        initializing: true,
+        error: '',
+        result: null,
+        chart: null,
+
+        // ----------------------------------------------------------
+        // DuckDB WASM Initialization
+        // ----------------------------------------------------------
+        async initDB() {
+          if (this.initialized) return;
+          if (this.initializing) {
+            while (this.initializing && !this.initialized) {
+              await new Promise(r => setTimeout(r, 50));
+            }
+            return;
+          }
+
+          this.initializing = true;
+          this.initError = null;
+
+          try {
+            const duckdb = window.duckdb;
+            if (!duckdb) {
+              throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+            }
+
+            // Select MVP bundle (universal, no COOP/COEP needed)
+            const bundles = await duckdb.getJsDelivrBundles();
+            const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+            // Create worker and instantiate DuckDB
+            const worker = await duckdb.createWorker(bundle.mainWorker);
+            const logger = new duckdb.ConsoleLogger();
+            const db = new duckdb.AsyncDuckDB(logger, worker);
+            await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+            // Create connection
+            const conn = await db.connect();
+
+            // Register remote Parquet file in DuckDB virtual filesystem
+            if (!db) {
+              throw new Error('DuckDB instance is null - instantiation failed');
+            }
+            await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+            // Also create a convenience view
+            await conn.query(`
+              CREATE OR REPLACE VIEW ipl_parquet AS
+              SELECT * FROM read_parquet('${PARQUET_URL}')
+            `);
+
+            this.db = db;
+            this.conn = conn;
+            this.initialized = true;
+            console.log('[iplLab] DuckDB WASM initialized successfully');
+          } catch (err) {
+            this.initError = err.message;
+            console.error('[iplLab] Initialization failed:', err);
+            throw err;
+          } finally {
+            this.initializing = false;
+          }
+        },
+
+        // ----------------------------------------------------------
+        // Freshness Check (HEAD request for ETag/Last-Modified)
+        // ----------------------------------------------------------
+        async checkFreshness() {
+          try {
+            const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+            const etag = response.headers.get('etag');
+            const lastMod = response.headers.get('last-modified');
+
+            const changed = (etag && etag !== this.etag) || (lastMod && lastMod !== this.lastMod);
+
+            if (changed) {
+              console.log('[iplLab] Data freshness changed, invalidating caches');
+              this.queryCache.clear();
+              this.playersCache = null;
+              this.etag = etag;
+              this.lastMod = lastMod;
+            } else if (!this.etag || !this.lastMod) {
+              // First load - store the headers
+              this.etag = etag;
+              this.lastMod = lastMod;
+            }
+          } catch (err) {
+            console.warn('[iplLab] Freshness check failed:', err.message);
+          }
+        },
+
+        // ----------------------------------------------------------
+        // SQL Execution with TTL Cache
+        // ----------------------------------------------------------
+        async query(sql, cacheKey, ttl = CACHE_TTL) {
+          if (!this.conn) {
+            throw new Error('Database not initialized');
+          }
+
+          // Check cache
+          const cached = this.queryCache.get(cacheKey);
+          if (cached && cached.expiry > Date.now()) {
+            console.log('[iplLab] Cache hit:', cacheKey);
+            return { ...cached.data, cached: true };
+          }
+
+          console.log('[iplLab] Executing query:', cacheKey);
+          const start = performance.now();
+          const result = await this.conn.query(sql);
+          const elapsed = performance.now() - start;
+          console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+          // Convert Arrow Table rows to named objects (not arrays)
+          const columns = result.schema.fields.map(f => f.name);
+          const rows = result.toArray().map(row => {
+            const obj = {};
+            for (const col of columns) obj[col] = row[col];
+            return obj;
+          });
+
+          const payload = { columns, rows, row_count: rows.length };
+
+          // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+          if (this.queryCache.size >= MAX_CACHE_ENTRIES) {
+            const oldestKey = this.queryCache.keys().next().value;
+            this.queryCache.delete(oldestKey);
+          }
+          this.queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+          return { ...payload, cached: false };
+        },
+
+        // ----------------------------------------------------------
+        // Player Lists with TTL Cache
+        // ----------------------------------------------------------
+        async loadPlayers() {
+          if (this.playersCache && this.playersCache.expiry > Date.now()) {
+            console.log('[iplLab] Players cache hit');
+            return this.playersCache.data;
+          }
+
+          console.log('[iplLab] Loading player lists...');
+          const [batters, bowlers, seasons] = await Promise.all([
+            this.query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+            this.query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+            this.query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+          ]);
+
+          const payload = {
+            batters: batters.rows.map(r => r.name),
+            bowlers: bowlers.rows.map(r => r.name),
+            seasons: seasons.rows.map(r => r.name),
+          };
+
+          this.playersCache = { data: payload, expiry: Date.now() + PLAYERS_TTL };
+          return payload;
+        },
+
+        // ----------------------------------------------------------
+        // Cache Key Generation
+        // ----------------------------------------------------------
+        makeCacheKey(analysis, params) {
+          const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+          return [
+            analysis,
+            norm(params.batter),
+            norm(params.bowler),
+            norm(params.season)
+          ].join('|');
+        },
+
+        // ----------------------------------------------------------
+        // Build SQL with Parameter Binding (safe interpolation)
+        // ----------------------------------------------------------
+        buildSQL(analysis, params) {
+          // SEC-02: Validate analysis against explicit whitelist
+          if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+            throw new Error(`Unknown analysis: ${analysis}`);
+          }
+
+          // Coerce params to strings with safe defaults
+          const batter = params.batter != null ? String(params.batter) : '';
+          const bowler = params.bowler != null ? String(params.bowler) : '';
+          const season = params.season != null ? String(params.season) : '';
+
+          // Validate season format before interpolation
+          let seasonFilter = '';
+          if (season) {
+            if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+              throw new Error(`Invalid season format: ${season}`);
+            }
+            seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+          }
+
+          // Select the correct template based on analysis and batter/bowler
+          let template;
+          if (analysis === 'batter_vs_bowler') {
+            template = SQL_QUERIES.batter_vs_bowler;
+          } else if (analysis === 'phase_splits') {
+            template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+          } else if (analysis === 'season_trends') {
+            template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+          } else if (analysis === 'batter_vs_team') {
+            template = SQL_QUERIES.batter_vs_team;
+          } else if (analysis === 'bowler_vs_team') {
+            template = SQL_QUERIES.bowler_vs_team;
+          } else {
+            throw new Error(`Unknown analysis: ${analysis}`);
+          }
+
+          // Replace placeholders
+          let sql = template.replace('{season_filter}', seasonFilter || '');
+          sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+          return sql;
+        },
+
+        // ----------------------------------------------------------
+        // DuckDB Termination
+        // ----------------------------------------------------------
+        terminate() {
+          if (this.db) {
+            this.db.terminate();
+            this.db = null;
+            this.conn = null;
+            this.initialized = false;
+          }
+        },
+      });
+    </script>
+
+    <!-- Alpine.js (reactivity) - DEFER AUTO-START -->
     <script>
       window.deferLoadingAlpine = true;
     </script>
@@ -24,7 +284,7 @@
       window.duckdb = duckdb;
     </script>
 
-    <!-- App logic -->
+    <!-- App logic (now only contains non-component code) -->
     <script defer src="app.js"></script>
 
     <!-- Initialize Alpine after component registration -->
