@@ -1,5 +1,5 @@
-// IPL Matchup Lab — DuckDB WASM Frontend (Option A)
-// All CDN imports: Alpine.js, Pico.css, Chart.js, DuckDB WASM @1.29.0
+// IPL Matchup Lab — DuckDB WASM Frontend (Option A) with Petite-Vue
+// All CDN imports: Petite-Vue, Pico.css, Chart.js, DuckDB WASM @1.29.0
 
 // ============================================================================
 // CONSTANTS & CONFIGURATION
@@ -159,38 +159,67 @@ const SQL_QUERIES = {
 
 const ANALYSIS_LABELS = {
   batter_vs_bowler: 'Batter vs Bowler',
-  phase_splits: 'Phase Splits',
+  phase_splits: 'Phase Splits (PP / Middle / Death)',
   season_trends: 'Season Trends',
   batter_vs_team: 'Batter vs Team',
   bowler_vs_team: 'Bowler vs Team',
 };
 
-// SEC-02: Whitelist of allowed analysis names (blocks prototype pollution)
-const ALLOWED_ANALYSES = new Set([
-  'batter_vs_bowler',
-  'phase_splits',
-  'season_trends',
-  'batter_vs_team',
-  'bowler_vs_team',
-]);
+const ALLOWED_ANALYSES = new Set(Object.keys(ANALYSIS_LABELS));
 
-const NUMERIC_COLUMNS = new Set([
-  'matches', 'balls', 'balls_faced', 'balls_bowled', 'runs', 'runs_conceded',
-  'dismissals', 'wickets', 'strike_rate', 'economy', 'average', 'runs_per_over'
-]);
+// ============================================================================
+// ANALYSIS FIELD ENABLE/DISABLE CONFIG (Reactive Filter Pattern)
+// ============================================================================
 
-// DAT-01: Return null for null/undefined so charts handle missing data correctly
+const ANALYSIS_FIELD_CONFIG = {
+  batter_vs_bowler: { batter: true,  bowler: true,  season: false },
+  phase_splits:     { batter: true,  bowler: true,  season: true  },
+  season_trends:    { batter: true,  bowler: true,  season: true  },
+  batter_vs_team:   { batter: true,  bowler: false, season: true  },
+  bowler_vs_team:   { batter: false, bowler: true,  season: true  },
+};
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
 function num(value) {
-  if (value === null || value === undefined) return null;
+  if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
-  return Number.isFinite(n) ? n : 0;
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
 }
 
 // ============================================================================
-// ALPINE STORE — Shared State (DB, Cache, Player Lists)
+// PETITE-VUE APP
 // ============================================================================
 
-Alpine.store('iplLab', {
+const { createApp, reactive, ref, computed, watch, onMounted, nextTick } = PetiteVue;
+
+// ============================================================================
+// SHARED STORE (Replaces Alpine.store)
+// ============================================================================
+
+const store = reactive({
   // DuckDB state
   db: null,
   conn: null,
@@ -212,7 +241,6 @@ Alpine.store('iplLab', {
   async initDB() {
     if (this.initialized) return;
     if (this.initializing) {
-      // Wait for in-flight initialization
       while (this.initializing && !this.initialized) {
         await new Promise(r => setTimeout(r, 50));
       }
@@ -241,11 +269,6 @@ Alpine.store('iplLab', {
       // Create connection
       const conn = await db.connect();
 
-      // Null-safety guard: ensure DuckDB instance is valid before registering file URL
-      if (!db) {
-        throw new Error('DuckDB instance is null - instantiation failed');
-      }
-
       // BUG-02: Register remote Parquet file in DuckDB virtual filesystem
       await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
 
@@ -258,7 +281,6 @@ Alpine.store('iplLab', {
       this.db = db;
       this.conn = conn;
       this.initialized = true;
-
       console.log('[iplLab] DuckDB WASM initialized successfully');
     } catch (err) {
       this.initError = err.message;
@@ -293,7 +315,6 @@ Alpine.store('iplLab', {
       }
     } catch (err) {
       console.warn('[iplLab] Freshness check failed:', err.message);
-      // Non-blocking - continue with cached data
     }
   },
 
@@ -318,7 +339,7 @@ Alpine.store('iplLab', {
     const elapsed = performance.now() - start;
     console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
 
-    // BUG-01: Convert Arrow Table rows to named objects (not arrays)
+    // Convert Arrow Table rows to named objects (not arrays)
     const columns = result.schema.fields.map(f => f.name);
     const rows = result.toArray().map(row => {
       const obj = {};
@@ -386,12 +407,12 @@ Alpine.store('iplLab', {
       throw new Error(`Unknown analysis: ${analysis}`);
     }
 
-    // SEC-02: Coerce params to strings with safe defaults
+    // Coerce params to strings with safe defaults
     const batter = params.batter != null ? String(params.batter) : '';
     const bowler = params.bowler != null ? String(params.bowler) : '';
     const season = params.season != null ? String(params.season) : '';
 
-    // SEC-02: Validate season format before interpolation
+    // Validate season format before interpolation
     let seasonFilter = '';
     if (season) {
       if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
@@ -402,60 +423,383 @@ Alpine.store('iplLab', {
 
     // Select the correct template based on analysis and batter/bowler
     let template;
-    if (analysis === 'phase_splits') {
+    if (analysis === 'batter_vs_bowler') {
+      template = SQL_QUERIES.batter_vs_bowler;
+    } else if (analysis === 'phase_splits') {
       template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
     } else if (analysis === 'season_trends') {
       template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
-    } else {
-      template = SQL_QUERIES[analysis];
-    }
-    if (!template) throw new Error(`Unknown analysis: ${analysis}`);
-
-    // Replace placeholders safely
-    let sql = template.replace('{season_filter}', seasonFilter);
-
-    // Bind parameters in order (batter, bowler)
-    const bindValues = [];
-    if (analysis === 'batter_vs_bowler') {
-      bindValues.push(batter, bowler);
-    } else if (analysis === 'phase_splits') {
-      bindValues.push(batter || bowler);
-    } else if (analysis === 'season_trends' || analysis === 'batter_vs_team') {
-      bindValues.push(batter || bowler);
+    } else if (analysis === 'batter_vs_team') {
+      template = SQL_QUERIES.batter_vs_team;
     } else if (analysis === 'bowler_vs_team') {
-      bindValues.push(bowler);
+      template = SQL_QUERIES.bowler_vs_team;
+    } else {
+      throw new Error(`Unknown analysis: ${analysis}`);
     }
 
-    // Simple positional replacement (?, ?) -> values
-    let idx = 0;
-    sql = sql.replace(/\?/g, () => {
-      const val = bindValues[idx++];
-      return `'${val.replace(/'/g, "''")}'`;
-    });
-
+    // Replace placeholders
+    let sql = template.replace('{season_filter}', seasonFilter || '');
+    sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
     return sql;
   },
 
   // ----------------------------------------------------------
-  // Cleanup
+  // DuckDB Termination
   // ----------------------------------------------------------
   terminate() {
-    if (this.conn) {
-      this.conn.close();
-      this.conn = null;
-    }
     if (this.db) {
       this.db.terminate();
       this.db = null;
+      this.conn = null;
+      this.initialized = false;
     }
-    this.initialized = false;
-  }
+  },
 });
 
 // ============================================================================
-// ALPINE COMPONENT — UI Logic (moved to index.html to ensure registration before Alpine starts)
+// MAIN APP COMPONENT
 // ============================================================================
-//
-// The matchupLab component is now registered in index.html BEFORE Alpine loads
-// to avoid the timing issue where Alpine starts before the component is registered.
-// See index.html for the component definition.
+
+const app = {
+  // State
+  players: { batters: [], bowlers: [], seasons: [] },
+  batter: '',
+  bowler: '',
+  season: '',
+  analysis: 'batter_vs_bowler',
+  analyses: Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label })),
+  loadingPlayers: true,
+  loading: false,
+  initializing: true,
+  error: '',
+  result: null,
+  chart: null,
+  chartCanvas: null,
+
+  // Computed
+  get hasData() {
+    return Boolean(this.result && this.result.rows && this.result.rows.length);
+  },
+
+  get resultTitle() {
+    return this.result ? ANALYSIS_LABELS[this.result.analysis] : '';
+  },
+
+  get resultSubtitle() {
+    if (!this.result) return '';
+    const p = this.result.params || {};
+    const bits = [];
+    if (p.batter) bits.push(`Batter: ${p.batter}`);
+    if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+    bits.push(`Season: ${p.season || 'All'}`);
+    bits.push(`${this.result.row_count} row(s)`);
+    if (this.result.cached) bits.push('cached');
+    return bits.join(' · ');
+  },
+
+  // Reactive field enable/disable
+  isFieldEnabled(field) {
+    const config = ANALYSIS_FIELD_CONFIG[this.analysis];
+    return config ? config[field] : true;
+  },
+
+  get batterDisabled() {
+    return this.loading || this.loadingPlayers || this.initializing || !this.isFieldEnabled('batter');
+  },
+  get bowlerDisabled() {
+    return this.loading || this.loadingPlayers || this.initializing || !this.isFieldEnabled('bowler');
+  },
+  get seasonDisabled() {
+    return this.loading || !this.isFieldEnabled('season');
+  },
+
+  // Watch analysis to clear disabled fields
+  watch: {
+    analysis(newVal) {
+      if (!this.isFieldEnabled('batter')) this.batter = '';
+      if (!this.isFieldEnabled('bowler')) this.bowler = '';
+      if (!this.isFieldEnabled('season')) this.season = '';
+      this.error = '';
+    }
+  },
+
+  // ----------------------------------------------------------
+  // Lifecycle
+  // ----------------------------------------------------------
+  async mounted() {
+    try {
+      // Initialize DuckDB WASM
+      await this.$store.initDB();
+
+      // Freshness check
+      await this.$store.checkFreshness();
+
+      // Load player lists
+      await this.loadPlayers();
+    } catch (err) {
+      this.error = `Initialization failed: ${err.message}`;
+      console.error('[matchupLab] Init error:', err);
+    } finally {
+      this.initializing = false;
+    }
+  },
+
+  // ----------------------------------------------------------
+  // Player Loading
+  // ----------------------------------------------------------
+  async loadPlayers() {
+    this.loadingPlayers = true;
+    this.error = '';
+    try {
+      const data = await this.$store.loadPlayers();
+      this.players = {
+        batters: data.batters || [],
+        bowlers: data.bowlers || [],
+        seasons: data.seasons || [],
+      };
+    } catch (err) {
+      this.error = `Failed to load players: ${err.message}`;
+      console.error('[matchupLab] Load players error:', err);
+    } finally {
+      this.loadingPlayers = false;
+    }
+  },
+
+  // ----------------------------------------------------------
+  // Validation
+  // ----------------------------------------------------------
+  validateSelection() {
+    const a = this.analysis;
+    if (a === 'batter_vs_bowler' && (!this.batter || !this.bowler)) {
+      return 'Select both a batter and a bowler for this analysis.';
+    }
+    if (a === 'batter_vs_team' && !this.batter) {
+      return 'Select a batter for this analysis.';
+    }
+    if (a === 'bowler_vs_team' && !this.bowler) {
+      return 'Select a bowler for this analysis.';
+    }
+    if ((a === 'phase_splits' || a === 'season_trends') && !this.batter && !this.bowler) {
+      return 'Select a batter or a bowler for this analysis.';
+    }
+    return '';
+  },
+
+  // ----------------------------------------------------------
+  // Main Query Execution
+  // ----------------------------------------------------------
+  async run() {
+    const problem = this.validateSelection();
+    if (problem) {
+      this.error = problem;
+      return;
+    }
+
+    this.loading = true;
+    this.error = '';
+    this.destroyChart();
+
+    const params = {
+      batter: this.batter,
+      bowler: this.bowler,
+      season: this.season || '',
+    };
+
+    const cacheKey = this.$store.makeCacheKey(this.analysis, params);
+
+    try {
+      const sql = this.$store.buildSQL(this.analysis, params);
+      const result = await this.$store.query(sql, cacheKey);
+
+      this.result = {
+        analysis: this.analysis,
+        params,
+        columns: result.columns,
+        rows: result.rows,
+        row_count: result.row_count,
+        cached: result.cached,
+      };
+
+      // Wait for DOM update then render chart
+      await nextTick();
+      if (this.hasData) this.renderChart();
+    } catch (err) {
+      this.result = null;
+      this.error = err.message;
+      console.error('[matchupLab] Query error:', err);
+    } finally {
+      this.loading = false;
+    }
+  },
+
+  // ----------------------------------------------------------
+  // Chart Rendering (Chart.js)
+  // ----------------------------------------------------------
+  toChartData(result) {
+    const rows = result.rows || [];
+    const analysis = result.analysis;
+    const first = rows[0] || {};
+    const hasRuns = Object.prototype.hasOwnProperty.call(first, 'runs');
+    const batting = hasRuns;
+
+    // Helper for dual-axis charts
+    const dualAxis = (labels, primaryKey, rateKey, primaryLabel, rateLabel, primaryColor = '#4f9dde', rateColor = '#f0b429') => ({
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: primaryLabel,
+            data: rows.map(r => num(r[primaryKey])),
+            backgroundColor: primaryColor,
+            yAxisID: 'y',
+          },
+          {
+            label: rateLabel,
+            type: 'line',
+            data: rows.map(r => num(r[rateKey])),
+            borderColor: rateColor,
+            backgroundColor: rateColor,
+            yAxisID: 'y1',
+          },
+        ],
+      },
+      options: this.dualAxisOptions(),
+    });
+
+    if (analysis === 'batter_vs_bowler') {
+      return {
+        type: 'bar',
+        data: {
+          labels: ['Runs', 'Balls faced', 'Dismissals'],
+          datasets: [{
+            label: `${first.batter || 'Batter'} vs ${first.bowler || 'bowler'}`,
+            data: [num(first.runs), num(first.balls_faced), num(first.dismissals)],
+            backgroundColor: ['#4f9dde', '#7a6ff0', '#e0656f'],
+          }],
+        },
+        options: this.baseOptions({ legend: false }),
+      };
+    }
+
+    if (analysis === 'phase_splits') {
+      return dualAxis(
+        rows.map(r => r.phase),
+        batting ? 'runs' : 'runs_conceded',
+        batting ? 'strike_rate' : 'economy',
+        batting ? 'Runs scored' : 'Runs conceded',
+        batting ? 'Strike rate' : 'Economy'
+      );
+    }
+
+    if (analysis === 'season_trends') {
+      return dualAxis(
+        rows.map(r => String(r.season)),
+        batting ? 'runs' : 'runs_conceded',
+        batting ? 'strike_rate' : 'economy',
+        batting ? 'Runs scored' : 'Runs conceded',
+        batting ? 'Strike rate' : 'Economy'
+      );
+    }
+
+    if (analysis === 'batter_vs_team') {
+      return dualAxis(
+        rows.map(r => r.opponent_team),
+        'runs',
+        'strike_rate',
+        'Runs',
+        'Strike rate'
+      );
+    }
+
+    // bowler_vs_team
+    return dualAxis(
+      rows.map(r => r.opponent_team),
+      'wickets',
+      'economy',
+      'Wickets',
+      'Economy',
+      '#e0656f'
+    );
+  },
+
+  baseOptions(extra = {}) {
+    return {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      plugins: {
+        legend: { display: true, labels: { color: '#c9d1d9' } },
+        ...(extra.plugins || {}),
+      },
+      scales: {
+        x: { ticks: { color: '#c9d1d9' }, grid: { color: 'rgba(255,255,255,0.08)' } },
+        y: {
+          beginAtZero: true,
+          ticks: { color: '#c9d1d9' },
+          grid: { color: 'rgba(255,255,255,0.08)' },
+        },
+      },
+    };
+  },
+
+  dualAxisOptions() {
+    const opts = this.baseOptions();
+    opts.scales.y1 = {
+      beginAtZero: true,
+      position: 'right',
+      ticks: { color: '#f0b429' },
+      grid: { drawOnChartArea: false },
+    };
+    return opts;
+  },
+
+  // ----------------------------------------------------------
+  // Helpers
+  // ----------------------------------------------------------
+  prettyHeader(col) {
+    return col
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, c => c.toUpperCase());
+  },
+
+  formatValue(value) {
+    if (value === null || value === undefined || value === '') return '—';
+    const n = Number(value);
+    if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+      if (Number.isInteger(n)) return String(n);
+      return n.toFixed(2);
+    }
+    return String(value);
+  },
+
+  destroyChart() {
+    if (this.chart) {
+      this.chart.destroy();
+      this.chart = null;
+    }
+  },
+
+  async renderChart() {
+    await nextTick();
+    const canvas = this.$refs.chartCanvas;
+    if (!canvas || typeof Chart === 'undefined') return;
+    this.destroyChart();
+    try {
+      this.chart = new Chart(canvas.getContext('2d'), this.toChartData(this.result));
+    } catch (err) {
+      this.error = `Chart error: ${err.message}`;
+      console.error('[matchupLab] Chart error:', err);
+    }
+  },
+
+  destroyChart() {
+    if (this.chart) {
+      this.chart.destroy();
+      this.chart = null;
+    }
+  },
+};
+
+// Mount the app
+createApp(app).mount('#app');

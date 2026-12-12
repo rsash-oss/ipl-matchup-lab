@@ -12,271 +12,8 @@
     <!-- Chart.js (charts) -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 
-    <!-- Alpine.js (reactivity) - DEFER AUTO-START, register component FIRST -->
-    <script>
-      window.deferLoadingAlpine = true;
-      // Register Alpine component BEFORE Alpine loads
-      window.AlpineComponents = window.AlpineComponents || {};
-      window.AlpineComponents.matchupLab = () => ({
-        // DuckDB state
-        db: null,
-        conn: null,
-        initialized: false,
-        initializing: false,
-        initError: null,
-
-        // Caches
-        queryCache: new Map(),
-        playersCache: null,
-
-        // Freshness tracking
-        etag: null,
-        lastMod: null,
-
-        // UI state
-        players: { batters: [], bowlers: [], seasons: [] },
-        batter: '',
-        bowler: '',
-        season: '',
-        analysis: 'batter_vs_bowler',
-        analyses: [],
-        loadingPlayers: true,
-        loading: false,
-        initializing: true,
-        error: '',
-        result: null,
-        chart: null,
-
-        // ----------------------------------------------------------
-        // DuckDB WASM Initialization
-        // ----------------------------------------------------------
-        async initDB() {
-          if (this.initialized) return;
-          if (this.initializing) {
-            while (this.initializing && !this.initialized) {
-              await new Promise(r => setTimeout(r, 50));
-            }
-            return;
-          }
-
-          this.initializing = true;
-          this.initError = null;
-
-          try {
-            const duckdb = window.duckdb;
-            if (!duckdb) {
-              throw new Error('DuckDB WASM not loaded. Check network/CDN.');
-            }
-
-            // Select MVP bundle (universal, no COOP/COEP needed)
-            const bundles = await duckdb.getJsDelivrBundles();
-            const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
-
-            // Create worker and instantiate DuckDB
-            const worker = await duckdb.createWorker(bundle.mainWorker);
-            const logger = new duckdb.ConsoleLogger();
-            const db = new duckdb.AsyncDuckDB(logger, worker);
-            await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-
-            // Create connection
-            const conn = await db.connect();
-
-            // Register remote Parquet file in DuckDB virtual filesystem
-            if (!db) {
-              throw new Error('DuckDB instance is null - instantiation failed');
-            }
-            await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
-
-            // Also create a convenience view
-            await conn.query(`
-              CREATE OR REPLACE VIEW ipl_parquet AS
-              SELECT * FROM read_parquet('${PARQUET_URL}')
-            `);
-
-            this.db = db;
-            this.conn = conn;
-            this.initialized = true;
-            console.log('[iplLab] DuckDB WASM initialized successfully');
-          } catch (err) {
-            this.initError = err.message;
-            console.error('[iplLab] Initialization failed:', err);
-            throw err;
-          } finally {
-            this.initializing = false;
-          }
-        },
-
-        // ----------------------------------------------------------
-        // Freshness Check (HEAD request for ETag/Last-Modified)
-        // ----------------------------------------------------------
-        async checkFreshness() {
-          try {
-            const response = await fetch(PARQUET_URL, { method: 'HEAD' });
-            const etag = response.headers.get('etag');
-            const lastMod = response.headers.get('last-modified');
-
-            const changed = (etag && etag !== this.etag) || (lastMod && lastMod !== this.lastMod);
-
-            if (changed) {
-              console.log('[iplLab] Data freshness changed, invalidating caches');
-              this.queryCache.clear();
-              this.playersCache = null;
-              this.etag = etag;
-              this.lastMod = lastMod;
-            } else if (!this.etag || !this.lastMod) {
-              // First load - store the headers
-              this.etag = etag;
-              this.lastMod = lastMod;
-            }
-          } catch (err) {
-            console.warn('[iplLab] Freshness check failed:', err.message);
-          }
-        },
-
-        // ----------------------------------------------------------
-        // SQL Execution with TTL Cache
-        // ----------------------------------------------------------
-        async query(sql, cacheKey, ttl = CACHE_TTL) {
-          if (!this.conn) {
-            throw new Error('Database not initialized');
-          }
-
-          // Check cache
-          const cached = this.queryCache.get(cacheKey);
-          if (cached && cached.expiry > Date.now()) {
-            console.log('[iplLab] Cache hit:', cacheKey);
-            return { ...cached.data, cached: true };
-          }
-
-          console.log('[iplLab] Executing query:', cacheKey);
-          const start = performance.now();
-          const result = await this.conn.query(sql);
-          const elapsed = performance.now() - start;
-          console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
-
-          // Convert Arrow Table rows to named objects (not arrays)
-          const columns = result.schema.fields.map(f => f.name);
-          const rows = result.toArray().map(row => {
-            const obj = {};
-            for (const col of columns) obj[col] = row[col];
-            return obj;
-          });
-
-          const payload = { columns, rows, row_count: rows.length };
-
-          // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
-          if (this.queryCache.size >= MAX_CACHE_ENTRIES) {
-            const oldestKey = this.queryCache.keys().next().value;
-            this.queryCache.delete(oldestKey);
-          }
-          this.queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
-
-          return { ...payload, cached: false };
-        },
-
-        // ----------------------------------------------------------
-        // Player Lists with TTL Cache
-        // ----------------------------------------------------------
-        async loadPlayers() {
-          if (this.playersCache && this.playersCache.expiry > Date.now()) {
-            console.log('[iplLab] Players cache hit');
-            return this.playersCache.data;
-          }
-
-          console.log('[iplLab] Loading player lists...');
-          const [batters, bowlers, seasons] = await Promise.all([
-            this.query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
-            this.query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
-            this.query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
-          ]);
-
-          const payload = {
-            batters: batters.rows.map(r => r.name),
-            bowlers: bowlers.rows.map(r => r.name),
-            seasons: seasons.rows.map(r => r.name),
-          };
-
-          this.playersCache = { data: payload, expiry: Date.now() + PLAYERS_TTL };
-          return payload;
-        },
-
-        // ----------------------------------------------------------
-        // Cache Key Generation
-        // ----------------------------------------------------------
-        makeCacheKey(analysis, params) {
-          const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
-          return [
-            analysis,
-            norm(params.batter),
-            norm(params.bowler),
-            norm(params.season)
-          ].join('|');
-        },
-
-        // ----------------------------------------------------------
-        // Build SQL with Parameter Binding (safe interpolation)
-        // ----------------------------------------------------------
-        buildSQL(analysis, params) {
-          // SEC-02: Validate analysis against explicit whitelist
-          if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
-            throw new Error(`Unknown analysis: ${analysis}`);
-          }
-
-          // Coerce params to strings with safe defaults
-          const batter = params.batter != null ? String(params.batter) : '';
-          const bowler = params.bowler != null ? String(params.bowler) : '';
-          const season = params.season != null ? String(params.season) : '';
-
-          // Validate season format before interpolation
-          let seasonFilter = '';
-          if (season) {
-            if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
-              throw new Error(`Invalid season format: ${season}`);
-            }
-            seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
-          }
-
-          // Select the correct template based on analysis and batter/bowler
-          let template;
-          if (analysis === 'batter_vs_bowler') {
-            template = SQL_QUERIES.batter_vs_bowler;
-          } else if (analysis === 'phase_splits') {
-            template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
-          } else if (analysis === 'season_trends') {
-            template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
-          } else if (analysis === 'batter_vs_team') {
-            template = SQL_QUERIES.batter_vs_team;
-          } else if (analysis === 'bowler_vs_team') {
-            template = SQL_QUERIES.bowler_vs_team;
-          } else {
-            throw new Error(`Unknown analysis: ${analysis}`);
-          }
-
-          // Replace placeholders
-          let sql = template.replace('{season_filter}', seasonFilter || '');
-          sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
-          return sql;
-        },
-
-        // ----------------------------------------------------------
-        // DuckDB Termination
-        // ----------------------------------------------------------
-        terminate() {
-          if (this.db) {
-            this.db.terminate();
-            this.db = null;
-            this.conn = null;
-            this.initialized = false;
-          }
-        },
-      });
-    </script>
-
-    <!-- Alpine.js (reactivity) - DEFER AUTO-START -->
-    <script>
-      window.deferLoadingAlpine = true;
-    </script>
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+    <!-- Petite-Vue (reactivity) - Official Vue subset, ~5.8KB gz -->
+    <script src="https://unpkg.com/petite-vue@0.4.1/dist/petite-vue.iife.min.js"></script>
 
     <!-- DuckDB WASM (Option A) - MVP bundle, pinned to @1.29.0 -->
     <script type="module">
@@ -284,15 +21,8 @@
       window.duckdb = duckdb;
     </script>
 
-    <!-- App logic (now only contains non-component code) -->
+    <!-- App logic -->
     <script defer src="app.js"></script>
-
-    <!-- Initialize Alpine after component registration -->
-    <script>
-      document.addEventListener('DOMContentLoaded', () => {
-        Alpine.start();
-      });
-    </script>
 
     <!-- Service Worker registration -->
     <script>
@@ -311,123 +41,114 @@
     </noscript>
   </head>
   <body>
-    <main class="container" x-data="matchupLab">
-      <nav>
-        <ul>
-          <li><strong>IPL Matchup Lab</strong></li>
-        </ul>
-        <ul>
-          <li><small>TigZig &middot; ball_by_ball_ipl.parquet &middot; DuckDB WASM</small></li>
-        </ul>
-      </nav>
+    <div id="app">
+      <main class="container">
+        <nav>
+          <ul>
+            <li><strong>IPL Matchup Lab</strong></li>
+          </ul>
+          <ul>
+            <li><small>TigZig &middot; ball_by_ball_ipl.parquet &middot; DuckDB WASM</small></li>
+          </ul>
+        </nav>
 
-      <header>
-        <hgroup>
-          <h1>Matchup analytics</h1>
-          <p>
-            Batter vs bowler, phase splits, season trends, and batter/bowler
-            records against each opponent.
-          </p>
-        </hgroup>
-      </header>
+        <header>
+          <hgroup>
+            <h1>Matchup analytics</h1>
+            <p>
+              Batter vs bowler, phase splits, season trends, and batter/bowler
+              records against each opponent.
+            </p>
+          </hgroup>
+        </header>
 
-      <article>
-        <form @submit.prevent="run">
-          <div class="grid">
-            <label>
-              Batter
-              <select x-model="batter" :disabled="loading || loadingPlayers || initializing">
-                <option value="">— Select batter —</option>
-                <template x-for="name in players.batters" :key="name">
-                  <option :value="name" x-text="name"></option>
-                </template>
-              </select>
-            </label>
-
-            <label>
-              Bowler
-              <select x-model="bowler" :disabled="loading || loadingPlayers || initializing">
-                <option value="">— Select bowler —</option>
-                <template x-for="name in players.bowlers" :key="name">
-                  <option :value="name" x-text="name"></option>
-                </template>
-              </select>
-            </label>
-          </div>
-
-          <div class="grid">
-            <label>
-              Analysis
-              <select x-model="analysis" :disabled="loading">
-                <template x-for="item in analyses" :key="item.value">
-                  <option :value="item.value" x-text="item.label"></option>
-                </template>
-              </select>
-            </label>
-
-            <label>
-              Season
-              <select x-model="season" :disabled="loading">
-                <option value="">All seasons</option>
-                <template x-for="s in players.seasons" :key="s">
-                  <option :value="s" x-text="s"></option>
-                </template>
-              </select>
-            </label>
-          </div>
-
-          <button type="submit" :aria-busy="loading" :disabled="loading || initializing">
-            <span x-show="!loading && !initializing">Analyze</span>
-            <span x-show="loading" x-cloak>Querying…</span>
-            <span x-show="initializing" x-cloak>Initializing DuckDB…</span>
-          </button>
-          <small x-show="loadingPlayers" x-cloak>Loading players…</small>
-          <small x-show="initializing && !loadingPlayers" x-cloak>Initializing database…</small>
-        </form>
-
-        <p x-show="error" x-cloak role="alert" class="error-box">
-          <strong>Error:</strong> <span x-text="error"></span>
-        </p>
-      </article>
-
-      <template x-if="result">
         <article>
+          <form @submit.prevent="run">
+            <div class="grid">
+              <label>
+                Batter
+                <select v-model="batter" :disabled="loading || loadingPlayers || initializing">
+                  <option value="">— Select batter —</option>
+                  <option v-for="name in players.batters" :key="name" :value="name">
+                    {{ name }}
+                  </option>
+                </select>
+              </label>
+
+              <label>
+                Bowler
+                <select v-model="bowler" :disabled="loading || loadingPlayers || initializing">
+                  <option value="">— Select bowler —</option>
+                  <option v-for="name in players.bowlers" :key="name" :value="name">
+                    {{ name }}
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid">
+              <label>
+                Analysis
+                <select v-model="analysis" :disabled="loading">
+                  <option v-for="item in analyses" :key="item.value" :value="item.value">
+                    {{ item.label }}
+                  </option>
+                </select>
+              </label>
+
+              <label>
+                Season
+                <select v-model="season" :disabled="loading">
+                  <option value="">All seasons</option>
+                  <option v-for="s in players.seasons" :key="s" :value="s">
+                    {{ s }}
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            <button type="submit" :aria-busy="loading" :disabled="loading || initializing">
+              <span v-show="!loading && !initializing">Analyze</span>
+              <span v-show="loading">Querying…</span>
+              <span v-show="initializing">Initializing DuckDB…</span>
+            </button>
+            <small v-show="loadingPlayers">Loading players…</small>
+            <small v-show="initializing && !loadingPlayers">Initializing database…</small>
+          </form>
+
+          <p v-show="error" role="alert" class="error-box">
+            <strong>Error:</strong> <span v-text="error"></span>
+          </p>
+        </article>
+
+        <article v-if="result">
           <header>
-            <h2 x-text="resultTitle"></h2>
-            <p x-text="resultSubtitle"></p>
+            <h2 v-text="resultTitle"></h2>
+            <p v-text="resultSubtitle"></p>
           </header>
 
-          <template x-if="!hasData">
-            <p><em>No data for this selection.</em></p>
-          </template>
+          <p v-if="!hasData"><em>No data for this selection.</em></p>
 
-          <template x-if="hasData">
-            <div>
-              <figure>
-                <canvas x-ref="chartCanvas" height="260"></canvas>
-              </figure>
-              <div class="table-wrap">
-                <table role="grid">
-                  <thead>
-                    <tr>
-                      <template x-for="col in result.columns" :key="col">
-                        <th scope="col" x-text="prettyHeader(col)"></th>
-                      </template>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <template x-for="(row, idx) in result.rows" :key="idx">
-                      <tr>
-                        <template x-for="col in result.columns" :key="col">
-                          <td x-text="formatValue(row[col])"></td>
-                        </template>
-                      </tr>
-                    </template>
-                  </tbody>
-                </table>
-              </div>
+          <div v-else>
+            <figure>
+              <canvas ref="chartCanvas" height="260"></canvas>
+            </figure>
+
+            <div class="table-wrap">
+              <table role="grid">
+                <thead>
+                  <tr>
+                    <th v-for="col in result.columns" :key="col" v-text="prettyHeader(col)"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(row, idx) in result.rows" :key="idx">
+                    <td v-for="col in result.columns" :key="col" v-text="formatValue(row[col])"></td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
-          </template>
+          </div>
 
           <footer>
             <small>
@@ -439,7 +160,6 @@
             </small>
           </footer>
         </article>
-      </template>
-    </main>
+    </div>
   </body>
 </html>
