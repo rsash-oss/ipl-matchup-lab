@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <base href="/ipl-matchup-lab/" />
     <title>IPL Matchup Lab</title>
 
     <!-- Pico.css (classless, dark-mode ready) -->
@@ -21,12 +22,12 @@
     </script>
 
     <!-- App logic -->
-    <script defer src="/app.js"></script>
+    <script defer src="app.js"></script>
 
     <!-- Service Worker registration -->
     <script>
       if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('/sw.js').catch(() => {});
+        navigator.serviceWorker.register('sw.js').catch(() => {});
       }
     </script>
 
