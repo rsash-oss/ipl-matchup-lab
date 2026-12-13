@@ -1,5 +1,5 @@
-// IPL Matchup Lab — DuckDB WASM Frontend (Option A) with Petite-Vue
-// All CDN imports: Petite-Vue, Pico.css, Chart.js, DuckDB WASM @1.29.0
+// IPL Matchup Lab — DuckDB WASM Frontend (Option A) with Preact + Signals
+// All CDN imports: Preact, @preact/signals, Pico.css, Chart.js, DuckDB WASM @1.29.0
 
 // ============================================================================
 // CONSTANTS & CONFIGURATION
@@ -168,7 +168,7 @@ const ANALYSIS_LABELS = {
 const ALLOWED_ANALYSES = new Set(Object.keys(ANALYSIS_LABELS));
 
 // ============================================================================
-// ANALYSIS FIELD ENABLE/DISABLE CONFIG (Reactive Filter Pattern)
+// FIELD ENABLE/DISABLE CONFIG (Reactive Filter Pattern)
 // ============================================================================
 
 const ANALYSIS_FIELD_CONFIG = {
@@ -210,596 +210,5455 @@ function formatValue(value) {
 }
 
 // ============================================================================
-// PETITE-VUE APP
+// MAIN APP (Preact + Signals)
 // ============================================================================
 
-const { createApp, reactive, ref, computed, watch, onMounted, nextTick } = PetiteVue;
+import { h, render } from 'https://esm.sh/preact@10.19.3';
+import { signal, computed, effect } from 'https://esm.sh/@preact/signals@1.2.3';
 
 // ============================================================================
-// SHARED STORE (Replaces Alpine.store)
+// MAIN APP (Preact + Signals)
 // ============================================================================
 
-const store = reactive({
-  // DuckDB state
-  db: null,
-  conn: null,
-  initialized: false,
-  initializing: false,
-  initError: null,
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
 
-  // Caches
-  queryCache: new Map(),     // key -> { data, expiry }
-  playersCache: null,        // { batters, bowlers, seasons, expiry }
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
 
-  // Freshness tracking
-  etag: null,
-  lastMod: null,
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
 
-  // ----------------------------------------------------------
-  // DuckDB WASM Initialization
-  // ----------------------------------------------------------
-  async initDB() {
-    if (this.initialized) return;
-    if (this.initializing) {
-      while (this.initializing && !this.initialized) {
-        await new Promise(r => setTimeout(r, 50));
-      }
-      return;
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
     }
 
-    this.initializing = true;
-    this.initError = null;
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
 
-    try {
-      const duckdb = window.duckdb;
-      if (!duckdb) {
-        throw new Error('DuckDB WASM not loaded. Check network/CDN.');
-      }
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
 
-      // Select MVP bundle (universal, no COOP/COEP needed)
-      const bundles = await duckdb.getJsDelivrBundles();
-      const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+    // Create connection
+    const conn = await dbInstance.connect();
 
-      // Create worker and instantiate DuckDB
-      const worker = await duckdb.createWorker(bundle.mainWorker);
-      const logger = new duckdb.ConsoleLogger();
-      const db = new duckdb.AsyncDuckDB(logger, worker);
-      await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-
-      // Create connection
-      const conn = await db.connect();
-
-      // BUG-02: Register remote Parquet file in DuckDB virtual filesystem
-      await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
-
-      // Also create a convenience view
-      await conn.query(`
-        CREATE OR REPLACE VIEW ipl_parquet AS
-        SELECT * FROM read_parquet('${PARQUET_URL}')
-      `);
-
-      this.db = db;
-      this.conn = conn;
-      this.initialized = true;
-      console.log('[iplLab] DuckDB WASM initialized successfully');
-    } catch (err) {
-      this.initError = err.message;
-      console.error('[iplLab] Initialization failed:', err);
-      throw err;
-    } finally {
-      this.initializing = false;
+    // Register remote Parquet file in DuckDB virtual filesystem
+    if (!dbInstance) {
+      throw new Error('DuckDB instance is null - instantiation failed');
     }
-  },
+    await dbInstance.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
 
-  // ----------------------------------------------------------
-  // Freshness Check (HEAD request for ETag/Last-Modified)
-  // ----------------------------------------------------------
-  async checkFreshness() {
-    try {
-      const response = await fetch(PARQUET_URL, { method: 'HEAD' });
-      const etag = response.headers.get('etag');
-      const lastMod = response.headers.get('last-modified');
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
 
-      const changed = (etag && etag !== this.etag) || (lastMod && lastMod !== this.lastMod);
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
 
-      if (changed) {
-        console.log('[iplLab] Data freshness changed, invalidating caches');
-        this.queryCache.clear();
-        this.playersCache = null;
-        this.etag = etag;
-        this.lastMod = lastMod;
-      } else if (!this.etag || !this.lastMod) {
-        // First load - store the headers
-        this.etag = etag;
-        this.lastMod = lastMod;
-      }
-    } catch (err) {
-      console.warn('[iplLab] Freshness check failed:', err.message);
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
     }
-  },
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
 
-  // ----------------------------------------------------------
-  // SQL Execution with TTL Cache
-  // ----------------------------------------------------------
-  async query(sql, cacheKey, ttl = CACHE_TTL) {
-    if (!this.conn) {
-      throw new Error('Database not initialized');
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
     }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
 
-    // Check cache
-    const cached = this.queryCache.get(cacheKey);
-    if (cached && cached.expiry > Date.now()) {
-      console.log('[iplLab] Cache hit:', cacheKey);
-      return { ...cached.data, cached: true };
-    }
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
 
-    console.log('[iplLab] Executing query:', cacheKey);
-    const start = performance.now();
-    const result = await this.conn.query(sql);
-    const elapsed = performance.now() - start;
-    console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
 
-    // Convert Arrow Table rows to named objects (not arrays)
-    const columns = result.schema.fields.map(f => f.name);
-    const rows = result.toArray().map(row => {
-      const obj = {};
-      for (const col of columns) obj[col] = row[col];
-      return obj;
-    });
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
 
-    const payload = { columns, rows, row_count: rows.length };
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
 
-    // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
-    if (this.queryCache.size >= MAX_CACHE_ENTRIES) {
-      const oldestKey = this.queryCache.keys().next().value;
-      this.queryCache.delete(oldestKey);
-    }
-    this.queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
 
-    return { ...payload, cached: false };
-  },
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
 
-  // ----------------------------------------------------------
-  // Player Lists with TTL Cache
-  // ----------------------------------------------------------
-  async loadPlayers() {
-    if (this.playersCache && this.playersCache.expiry > Date.now()) {
-      console.log('[iplLab] Players cache hit');
-      return this.playersCache.data;
-    }
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
 
-    console.log('[iplLab] Loading player lists...');
-    const [batters, bowlers, seasons] = await Promise.all([
-      this.query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
-      this.query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
-      this.query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
-    ]);
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+});
 
-    const payload = {
-      batters: batters.rows.map(r => r.name),
-      bowlers: bowlers.rows.map(r => r.name),
-      seasons: seasons.rows.map(r => r.name),
-    };
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
 
-    this.playersCache = { data: payload, expiry: Date.now() + PLAYERS_TTL };
-    return payload;
-  },
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
 
-  // ----------------------------------------------------------
-  // Cache Key Generation
-  // ----------------------------------------------------------
-  makeCacheKey(analysis, params) {
-    const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
-    return [
-      analysis,
-      norm(params.batter),
-      norm(params.bowler),
-      norm(params.season)
-    ].join('|');
-  },
-
-  // ----------------------------------------------------------
-  // Build SQL with Parameter Binding (safe interpolation)
-  // ----------------------------------------------------------
-  buildSQL(analysis, params) {
-    // SEC-02: Validate analysis against explicit whitelist
-    if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
-      throw new Error(`Unknown analysis: ${analysis}`);
-    }
-
-    // Coerce params to strings with safe defaults
-    const batter = params.batter != null ? String(params.batter) : '';
-    const bowler = params.bowler != null ? String(params.bowler) : '';
-    const season = params.season != null ? String(params.season) : '';
-
-    // Validate season format before interpolation
-    let seasonFilter = '';
-    if (season) {
-      if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
-        throw new Error(`Invalid season format: ${season}`);
-      }
-      seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
-    }
-
-    // Select the correct template based on analysis and batter/bowler
-    let template;
-    if (analysis === 'batter_vs_bowler') {
-      template = SQL_QUERIES.batter_vs_bowler;
-    } else if (analysis === 'phase_splits') {
-      template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
-    } else if (analysis === 'season_trends') {
-      template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
-    } else if (analysis === 'batter_vs_team') {
-      template = SQL_QUERIES.batter_vs_team;
-    } else if (analysis === 'bowler_vs_team') {
-      template = SQL_QUERIES.bowler_vs_team;
-    } else {
-      throw new Error(`Unknown analysis: ${analysis}`);
-    }
-
-    // Replace placeholders
-    let sql = template.replace('{season_filter}', seasonFilter || '');
-    sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
-    return sql;
-  },
-
-  // ----------------------------------------------------------
-  // DuckDB Termination
-  // ----------------------------------------------------------
-  terminate() {
-    if (this.db) {
-      this.db.terminate();
-      this.db = null;
-      this.conn = null;
-      this.initialized = false;
-    }
-  },
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
 });
 
 // ============================================================================
-// MAIN APP COMPONENT
+// UTILITY FUNCTIONS
 // ============================================================================
 
-const app = {
-  // State
-  players: { batters: [], bowlers: [], seasons: [] },
-  batter: '',
-  bowler: '',
-  season: '',
-  analysis: 'batter_vs_bowler',
-  analyses: Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label })),
-  loadingPlayers: true,
-  loading: false,
-  initializing: true,
-  error: '',
-  result: null,
-  chart: null,
-  chartCanvas: null,
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
 
-  // Computed
-  get hasData() {
-    return Boolean(this.result && this.result.rows && this.result.rows.length);
-  },
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
 
-  get resultTitle() {
-    return this.result ? ANALYSIS_LABELS[this.result.analysis] : '';
-  },
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
 
-  get resultSubtitle() {
-    if (!this.result) return '';
-    const p = this.result.params || {};
-    const bits = [];
-    if (p.batter) bits.push(`Batter: ${p.batter}`);
-    if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
-    bits.push(`Season: ${p.season || 'All'}`);
-    bits.push(`${this.result.row_count} row(s)`);
-    if (this.result.cached) bits.push('cached');
-    return bits.join(' · ');
-  },
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
 
-  // Reactive field enable/disable
-  isFieldEnabled(field) {
-    const config = ANALYSIS_FIELD_CONFIG[this.analysis];
-    return config ? config[field] : true;
-  },
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
 
-  get batterDisabled() {
-    return this.loading || this.loadingPlayers || this.initializing || !this.isFieldEnabled('batter');
-  },
-  get bowlerDisabled() {
-    return this.loading || this.loadingPlayers || this.initializing || !this.isFieldEnabled('bowler');
-  },
-  get seasonDisabled() {
-    return this.loading || !this.isFieldEnabled('season');
-  },
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
 
-  // Watch analysis to clear disabled fields
-  watch: {
-    analysis(newVal) {
-      if (!this.isFieldEnabled('batter')) this.batter = '';
-      if (!this.isFieldEnabled('bowler')) this.bowler = '';
-      if (!this.isFieldEnabled('season')) this.season = '';
-      this.error = '';
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
     }
-  },
+    return;
+  }
 
-  // ----------------------------------------------------------
-  // Lifecycle
-  // ----------------------------------------------------------
-  async mounted() {
-    try {
-      // Initialize DuckDB WASM
-      await this.$store.initDB();
+  initializing.value = true;
+  initError.value = null;
 
-      // Freshness check
-      await this.$store.checkFreshness();
-
-      // Load player lists
-      await this.loadPlayers();
-    } catch (err) {
-      this.error = `Initialization failed: ${err.message}`;
-      console.error('[matchupLab] Init error:', err);
-    } finally {
-      this.initializing = false;
-    }
-  },
-
-  // ----------------------------------------------------------
-  // Player Loading
-  // ----------------------------------------------------------
-  async loadPlayers() {
-    this.loadingPlayers = true;
-    this.error = '';
-    try {
-      const data = await this.$store.loadPlayers();
-      this.players = {
-        batters: data.batters || [],
-        bowlers: data.bowlers || [],
-        seasons: data.seasons || [],
-      };
-    } catch (err) {
-      this.error = `Failed to load players: ${err.message}`;
-      console.error('[matchupLab] Load players error:', err);
-    } finally {
-      this.loadingPlayers = false;
-    }
-  },
-
-  // ----------------------------------------------------------
-  // Validation
-  // ----------------------------------------------------------
-  validateSelection() {
-    const a = this.analysis;
-    if (a === 'batter_vs_bowler' && (!this.batter || !this.bowler)) {
-      return 'Select both a batter and a bowler for this analysis.';
-    }
-    if (a === 'batter_vs_team' && !this.batter) {
-      return 'Select a batter for this analysis.';
-    }
-    if (a === 'bowler_vs_team' && !this.bowler) {
-      return 'Select a bowler for this analysis.';
-    }
-    if ((a === 'phase_splits' || a === 'season_trends') && !this.batter && !this.bowler) {
-      return 'Select a batter or a bowler for this analysis.';
-    }
-    return '';
-  },
-
-  // ----------------------------------------------------------
-  // Main Query Execution
-  // ----------------------------------------------------------
-  async run() {
-    const problem = this.validateSelection();
-    if (problem) {
-      this.error = problem;
-      return;
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
     }
 
-    this.loading = true;
-    this.error = '';
-    this.destroyChart();
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
 
-    const params = {
-      batter: this.batter,
-      bowler: this.bowler,
-      season: this.season || '',
-    };
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
 
-    const cacheKey = this.$store.makeCacheKey(this.analysis, params);
+    // Create connection
+    const conn = await dbInstance.connect();
 
-    try {
-      const sql = this.$store.buildSQL(this.analysis, params);
-      const result = await this.$store.query(sql, cacheKey);
-
-      this.result = {
-        analysis: this.analysis,
-        params,
-        columns: result.columns,
-        rows: result.rows,
-        row_count: result.row_count,
-        cached: result.cached,
-      };
-
-      // Wait for DOM update then render chart
-      await nextTick();
-      if (this.hasData) this.renderChart();
-    } catch (err) {
-      this.result = null;
-      this.error = err.message;
-      console.error('[matchupLab] Query error:', err);
-    } finally {
-      this.loading = false;
+    // Register remote Parquet file in DuckDB virtual filesystem
+    if (!dbInstance) {
+      throw new Error('DuckDB instance is null - instantiation failed');
     }
-  },
+    await dbInstance.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
 
-  // ----------------------------------------------------------
-  // Chart Rendering (Chart.js)
-  // ----------------------------------------------------------
-  toChartData(result) {
-    const rows = result.rows || [];
-    const analysis = result.analysis;
-    const first = rows[0] || {};
-    const hasRuns = Object.prototype.hasOwnProperty.call(first, 'runs');
-    const batting = hasRuns;
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
 
-    // Helper for dual-axis charts
-    const dualAxis = (labels, primaryKey, rateKey, primaryLabel, rateLabel, primaryColor = '#4f9dde', rateColor = '#f0b429') => ({
-      type: 'bar',
-      data: {
-        labels,
-        datasets: [
-          {
-            label: primaryLabel,
-            data: rows.map(r => num(r[primaryKey])),
-            backgroundColor: primaryColor,
-            yAxisID: 'y',
-          },
-          {
-            label: rateLabel,
-            type: 'line',
-            data: rows.map(r => num(r[rateKey])),
-            borderColor: rateColor,
-            backgroundColor: rateColor,
-            yAxisID: 'y1',
-          },
-        ],
-      },
-      options: this.dualAxisOptions(),
-    });
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
 
-    if (analysis === 'batter_vs_bowler') {
-      return {
-        type: 'bar',
-        data: {
-          labels: ['Runs', 'Balls faced', 'Dismissals'],
-          datasets: [{
-            label: `${first.batter || 'Batter'} vs ${first.bowler || 'bowler'}`,
-            data: [num(first.runs), num(first.balls_faced), num(first.dismissals)],
-            backgroundColor: ['#4f9dde', '#7a6ff0', '#e0656f'],
-          }],
-        },
-        options: this.baseOptions({ legend: false }),
-      };
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+});
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
     }
 
-    if (analysis === 'phase_splits') {
-      return dualAxis(
-        rows.map(r => r.phase),
-        batting ? 'runs' : 'runs_conceded',
-        batting ? 'strike_rate' : 'economy',
-        batting ? 'Runs scored' : 'Runs conceded',
-        batting ? 'Strike rate' : 'Economy'
-      );
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+});
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
     }
 
-    if (analysis === 'season_trends') {
-      return dualAxis(
-        rows.map(r => String(r.season)),
-        batting ? 'runs' : 'runs_conceded',
-        batting ? 'strike_rate' : 'economy',
-        batting ? 'Runs scored' : 'Runs conceded',
-        batting ? 'Strike rate' : 'Economy'
-      );
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+});
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
     }
 
-    if (analysis === 'batter_vs_team') {
-      return dualAxis(
-        rows.map(r => r.opponent_team),
-        'runs',
-        'strike_rate',
-        'Runs',
-        'Strike rate'
-      );
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
     }
 
-    // bowler_vs_team
-    return dualAxis(
-      rows.map(r => r.opponent_team),
-      'wickets',
-      'economy',
-      'Wickets',
-      'Economy',
-      '#e0656f'
-    );
-  },
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
 
-  baseOptions(extra = {}) {
-    return {
-      responsive: true,
-      maintainAspectRatio: false,
-      animation: false,
-      plugins: {
-        legend: { display: true, labels: { color: '#c9d1d9' } },
-        ...(extra.plugins || {}),
-      },
-      scales: {
-        x: { ticks: { color: '#c9d1d9' }, grid: { color: 'rgba(255,255,255,0.08)' } },
-        y: {
-          beginAtZero: true,
-          ticks: { color: '#c9d1d9' },
-          grid: { color: 'rgba(255,255,255,0.08)' },
-        },
-      },
-    };
-  },
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
 
-  dualAxisOptions() {
-    const opts = this.baseOptions();
-    opts.scales.y1 = {
-      beginAtZero: true,
-      position: 'right',
-      ticks: { color: '#f0b429' },
-      grid: { drawOnChartArea: false },
-    };
-    return opts;
-  },
+    // Create connection
+    const conn = await dbInstance.connect();
 
-  // ----------------------------------------------------------
-  // Helpers
-  // ----------------------------------------------------------
-  prettyHeader(col) {
-    return col
-      .replace(/_/g, ' ')
-      .replace(/\b\w/g, c => c.toUpperCase());
-  },
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
 
-  formatValue(value) {
-    if (value === null || value === undefined || value === '') return '—';
-    const n = Number(value);
-    if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
-      if (Number.isInteger(n)) return String(n);
-      return n.toFixed(2);
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
     }
-    return String(value);
-  },
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
 
-  destroyChart() {
-    if (this.chart) {
-      this.chart.destroy();
-      this.chart = null;
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
     }
-  },
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
 
-  async renderChart() {
-    await nextTick();
-    const canvas = this.$refs.chartCanvas;
-    if (!canvas || typeof Chart === 'undefined') return;
-    this.destroyChart();
-    try {
-      this.chart = new Chart(canvas.getContext('2d'), this.toChartData(this.result));
-    } catch (err) {
-      this.error = `Chart error: ${err.message}`;
-      console.error('[matchupLab] Chart error:', err);
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+});
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
     }
-  },
+    return;
+  }
 
-  destroyChart() {
-    if (this.chart) {
-      this.chart.destroy();
-      this.chart = null;
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
     }
-  },
-};
 
-// Mount the app
-createApp(app).mount('#app');
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// SHARED STORE (Signals)
+// ============================================================================
+
+// DuckDB state
+const db = signal(null);
+const conn = signal(null);
+const initialized = signal(false);
+const initializing = signal(false);
+const initError = signal(null);
+
+// Caches
+const queryCache = new Map();     // key -> { data, expiry }
+const playersCache = signal(null);        // { batters, bowlers, seasons, expiry }
+
+// Freshness tracking
+const etag = signal(null);
+const lastMod = signal(null);
+
+// ----------------------------------------------------------
+// DuckDB WASM Initialization
+// ----------------------------------------------------------
+async function initDB() {
+  if (initialized.value) return;
+  if (initializing.value) {
+    while (initializing.value && !initialized.value) {
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return;
+  }
+
+  initializing.value = true;
+  initError.value = null;
+
+  try {
+    const duckdb = window.duckdb;
+    if (!duckdb) {
+      throw new Error('DuckDB WASM not loaded. Check network/CDN.');
+    }
+
+    // Select MVP bundle (universal, no COOP/COEP needed)
+    const bundles = await duckdb.getJsDelivrBundles();
+    const bundle = await duckdb.selectBundle(bundles, { mainModule: DUCKDB_BUNDLE });
+
+    // Create worker and instantiate DuckDB
+    const worker = await duckdb.createWorker(bundle.mainWorker);
+    const logger = new duckdb.ConsoleLogger();
+    const dbInstance = new duckdb.AsyncDuckDB(logger, worker);
+    await dbInstance.instantiate(bundle.mainModule, bundle.pthreadWorker);
+
+    // Create connection
+    const conn = await dbInstance.connect();
+
+    // Register remote Parquet file in DuckDB virtual filesystem
+    await db.registerFileURL('ipl.parquet', PARQUET_URL, duckdb.DuckDBDataProtocol.HTTP, false);
+
+    // Also create a convenience view
+    await conn.query(`
+      CREATE OR REPLACE VIEW ipl_parquet AS
+      SELECT * FROM read_parquet('${PARQUET_URL}')
+    `);
+
+    db.value = dbInstance;
+    conn.value = conn;
+    initialized.value = true;
+    console.log('[iplLab] DuckDB WASM initialized successfully');
+  } catch (err) {
+    initError.value = err.message;
+    console.error('[iplLab] Initialization failed:', err);
+    throw err;
+  } finally {
+    initializing.value = false;
+  }
+}
+
+// ----------------------------------------------------------
+// Freshness Check (HEAD request for ETag/Last-Modified)
+// ----------------------------------------------------------
+async function checkFreshness() {
+  try {
+    const response = await fetch(PARQUET_URL, { method: 'HEAD' });
+    const etag = response.headers.get('etag');
+    const lastMod = response.headers.get('last-modified');
+
+    const changed = (etag && etag !== etag.value) || (lastMod && lastMod !== lastMod.value);
+
+    if (changed) {
+      console.log('[iplLab] Data freshness changed, invalidating caches');
+      queryCache.clear();
+      playersCache.value = null;
+      etag.value = etag;
+      lastMod.value = lastMod;
+    } else if (!etag.value || !lastMod.value) {
+      // First load - store the headers
+      etag.value = etag;
+      lastMod.value = lastMod;
+    }
+  } catch (err) {
+    console.warn('[iplLab] Freshness check failed:', err.message);
+  }
+}
+
+// ----------------------------------------------------------
+// SQL Execution with TTL Cache
+// ----------------------------------------------------------
+const queryCache = new Map();
+
+async function query(sql, cacheKey, ttl = CACHE_TTL) {
+  if (!conn.value) {
+    throw new Error('Database not initialized');
+  }
+
+  // Check cache
+  const cached = queryCache.get(cacheKey);
+  if (cached && cached.expiry > Date.now()) {
+    console.log('[iplLab] Cache hit:', cacheKey);
+    return { ...cached.data, cached: true };
+  }
+
+  console.log('[iplLab] Executing query:', cacheKey);
+  const start = performance.now();
+  const result = await conn.value.query(sql);
+  const elapsed = performance.now() - start;
+  console.log(`[iplLab] Query took ${elapsed.toFixed(0)}ms`);
+
+  // Convert Arrow Table rows to named objects (not arrays)
+  const columns = result.schema.fields.map(f => f.name);
+  const rows = result.toArray().map(row => {
+    const obj = {};
+    for (const col of columns) obj[col] = row[col];
+    return obj;
+  });
+
+  const payload = { columns, rows, row_count: rows.length };
+
+  // PERF-01: Bound cache with LRU eviction (cap at MAX_CACHE_ENTRIES)
+  if (queryCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = queryCache.keys().next().value;
+    queryCache.delete(oldestKey);
+  }
+  queryCache.set(cacheKey, { data: payload, expiry: Date.now() + ttl });
+
+  return { ...payload, cached: false };
+}
+
+// ----------------------------------------------------------
+// Player Lists with TTL Cache
+// ----------------------------------------------------------
+const playersCache = { data: null, expiry: 0 };
+
+async function loadPlayers() {
+  const cached = playersCache;
+  if (cached.data && cached.expiry > Date.now()) {
+    console.log('[iplLab] Players cache hit');
+    return cached.data;
+  }
+
+  console.log('[iplLab] Loading player lists...');
+  const [batters, bowlers, seasons] = await Promise.all([
+    query(SQL_QUERIES.players_batters, 'players_batters', PLAYERS_TTL),
+    query(SQL_QUERIES.players_bowlers, 'players_bowlers', PLAYERS_TTL),
+    query(SQL_QUERIES.players_seasons, 'players_seasons', PLAYERS_TTL),
+  ]);
+
+  const payload = {
+    batters: batters.rows.map(r => r.name),
+    bowlers: bowlers.rows.map(r => r.name),
+    seasons: seasons.rows.map(r => r.name),
+  };
+
+  playersCache.data = payload;
+  playersCache.expiry = Date.now() + PLAYERS_TTL;
+  return payload;
+}
+
+// ----------------------------------------------------------
+// Cache Key Generation
+// ----------------------------------------------------------
+function makeCacheKey(analysis, params) {
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return [
+    analysis,
+    norm(params.batter),
+    norm(params.bowler),
+    norm(params.season)
+  ].join('|');
+}
+
+// ----------------------------------------------------------
+// Build SQL with Parameter Binding (safe interpolation)
+// ----------------------------------------------------------
+function buildSQL(analysis, params) {
+  // SEC-02: Validate analysis against explicit whitelist
+  if (typeof analysis !== 'string' || !ALLOWED_ANALYSES.has(analysis)) {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Coerce params to strings with safe defaults
+  const batter = params.batter != null ? String(params.batter) : '';
+  const bowler = params.bowler != null ? String(params.bowler) : '';
+  const season = params.season != null ? String(params.season) : '';
+
+  // Validate season format before interpolation
+  let seasonFilter = '';
+  if (season) {
+    if (!/^\d{4}(\/\d{2,4})?$/.test(season)) {
+      throw new Error(`Invalid season format: ${season}`);
+    }
+    seasonFilter = `AND season = '${season.replace(/'/g, "''")}'`;
+  }
+
+  // Select the correct template based on analysis and batter/bowler
+  let template;
+  if (analysis === 'batter_vs_bowler') {
+    template = SQL_QUERIES.batter_vs_bowler;
+  } else if (analysis === 'phase_splits') {
+    template = batter ? SQL_QUERIES.phase_splits_batter : SQL_QUERIES.phase_splits_bowler;
+  } else if (analysis === 'season_trends') {
+    template = batter ? SQL_QUERIES.season_trends_batter : SQL_QUERIES.season_trends_bowler;
+  } else if (analysis === 'batter_vs_team') {
+    template = SQL_QUERIES.batter_vs_team;
+  } else if (analysis === 'bowler_vs_team') {
+    template = SQL_QUERIES.bowler_vs_team;
+  } else {
+    throw new Error(`Unknown analysis: ${analysis}`);
+  }
+
+  // Replace placeholders
+  let sql = template.replace('{season_filter}', seasonFilter || '');
+  sql = sql.replace(/\?/g, () => `'${batter || bowler}'`);
+  return sql;
+}
+
+// ----------------------------------------------------------
+// DuckDB Termination
+// ----------------------------------------------------------
+function terminate() {
+  if (db.value) {
+    db.value.terminate();
+    db.value = null;
+    conn.value = null;
+    initialized.value = false;
+  }
+}
+
+// ============================================================================
+// MAIN APP COMPONENT (Preact + Signals)
+// ============================================================================
+
+// State signals
+const players = signal({ batters: [], bowlers: [], seasons: [] });
+const batter = signal('');
+const bowler = signal('');
+const season = signal('');
+const analysis = signal('batter_vs_bowler');
+const analyses = signal(
+  Object.entries(ANALYSIS_LABELS).map(([value, label]) => ({ value, label }))
+);
+const loadingPlayers = signal(true);
+const loading = signal(false);
+const initializing = signal(true);
+const error = signal('');
+const result = signal(null);
+const chart = signal(null);
+const chartCanvas = signal(null);
+
+// Computed
+const hasData = computed(() => Boolean(result.value && result.value.rows && result.value.rows.length));
+
+const resultTitle = computed(() => result.value ? ANALYSIS_LABELS[result.value.analysis] : '');
+
+const resultSubtitle = computed(() => {
+  if (!result.value) return '';
+  const p = result.value.params || {};
+  const bits = [];
+  if (p.batter) bits.push(`Batter: ${p.batter}`);
+  if (p.bowler) bits.push(`Bowler: ${p.bowler}`);
+  bits.push(`Season: ${p.season || 'All'}`);
+  bits.push(`${result.value.row_count} row(s)`);
+  if (result.value.cached) bits.push('cached');
+  return bits.join(' · ');
+}
+
+// Reactive field enable/disable
+function isFieldEnabled(field) {
+  const config = ANALYSIS_FIELD_CONFIG[analysis.value];
+  return config ? config[field] : true;
+}
+
+const batterDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('batter'));
+const bowlerDisabled = computed(() => loading.value || loadingPlayers.value || initializing.value || !isFieldEnabled('bowler'));
+const seasonDisabled = computed(() => loading.value || !isFieldEnabled('season'));
+
+// Watch analysis to clear disabled fields
+effect(() => {
+  const currentAnalysis = analysis.value;
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].batter) batter.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].bowler) bowler.value = '';
+  if (!ANALYSIS_FIELD_CONFIG[currentAnalysis].season) season.value = '';
+  error.value = '';
+});
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+
+function num(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+function prettyHeader(col) {
+  return col
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatValue(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  const n = Number(value);
+  if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(n))) {
+    if (Number.isInteger(n)) return String(n);
+    return n.toFixed(2);
+  }
+  return String(value);
+}
+
+// ============================================================================
+// MAIN APP ENTRY POINT
+// ============================================================================
+
+// DOM elements
+const batterSelect = document.getElementById('batter-select');
+const bowlerSelect = document.getElementById('bowler-select');
+const seasonSelect = document.getElementById('season-select');
+const analysisSelect = document.getElementById('analysis-select');
+const runBtn = document.getElementById('run-btn');
+const btnText = document.getElementById('btn-text');
+const btnLoading = document.getElementById('btn-loading');
+const btnInit = document.getElementById('btn-init');
+const loadingPlayersEl = document.getElementById('loading-players');
+const initDbEl = document.getElementById('init-db');
+const errorBox = document.getElementById('error-box');
+const errorText = document.getElementById('error-text');
+const resultsArticle = document.getElementById('results-article');
+const noData = document.getElementById('no-data');
+const resultsContent = document.getElementById('results-content');
+const resultTitleEl = document.getElementById('result-title');
+const resultSubtitleEl = document.getElementById('result-subtitle');
+const tableHead = document.getElementById('table-head');
+const tableBody = document.getElementById('table-body');
+
+// Reactive UI update function
+function updateUI() {
+  // Populate batter dropdown
+  batterSelect.innerHTML = '<option value="">— Select batter —</option>' +
+    players.value.batters.map(name => `<option value="${name}">${name}</option>`).join('');
+
+  // Populate bowler dropdown
+  bowlerSelect.innerHTML = '<option value="">— Select bowler —</option>' +
+    players.value.bowlers.map(name => `<option value="${name}">${name}</option>`).join('');
+
+  // Populate season dropdown
+  seasonSelect.innerHTML = '<option value="">All seasons</option>' +
+    players.value.seasons.map(s => `<option value="${s}">${s}</option>`).join('');
+
+  // Populate analysis dropdown
+  analysisSelect.innerHTML = analyses.value.map(a => `<option value="${a.value}">${a.label}</option>`).join('');
+
+  // Disabled states
+  batterSelect.disabled = batterDisabled.value;
+  bowlerSelect.disabled = bowlerDisabled.value;
+  seasonSelect.disabled = seasonDisabled.value;
+
+  // Loading states
+  loadingPlayersEl.hidden = !loadingPlayers.value;
+  initDbEl.hidden = !initializing.value;
+
+  // Button state
+  if (loading.value) {
+    runBtn.disabled = true;
+    document.getElementById('btn-text').hidden = true;
+    btnLoading.hidden = false;
+    document.getElementById('btn-init').hidden = true;
+  } else if (initializing.value) {
+    runBtn.disabled = true;
+    document.getElementById('btn-text').hidden = true;
+    btnLoading.hidden = true;
+    document.getElementById('btn-init').hidden = false;
+  } else {
+    runBtn.disabled = false;
+    document.getElementById('btn-text').hidden = false;
+    btnLoading.hidden = true;
+    document.getElementById('btn-init').hidden = true;
+  }
+
+  // Error
+  if (error.value) {
+    errorBox.hidden = false;
+    document.getElementById('error-text').textContent = error.value;
+  } else {
+    errorBox.hidden = true;
+  }
+
+  // Results
+  if (result.value) {
+    resultsArticle.hidden = false;
+    if (hasData.value) {
+      noData.hidden = true;
+      document.getElementById('results-content').hidden = false;
+      document.getElementById('result-title').textContent = resultTitle.value;
+      resultSubtitleEl.textContent = resultSubtitle.value;
+
+      // Table
+      tableHead.innerHTML = result.value.columns.map(col => `<th scope="col">${prettyHeader(col)}</th>`).join('');
+      tableBody.innerHTML = result.value.rows.map(row =>
+        '<tr>' + result.value.columns.map(col => `<td>${formatValue(row[col])}</td>`).join('') + '</tr>'
+      ).join('');
+
+      // Chart
+      renderChart();
+    } else {
+      noData.hidden = false;
+      document.getElementById('results-content').hidden = true;
+    }
+  } else {
+    document.getElementById('results-article').hidden = true;
+  }
+
+  // Disabled states
+  batterSelect.disabled = batterDisabled.value;
+  bowlerSelect.disabled = bowlerDisabled.value;
+  seasonSelect.disabled = seasonDisabled.value;
+}
+
+// Event listeners
+document.getElementById('query-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  run();
+});
+
+// Bind select values to signals
+document.getElementById('batter-select').addEventListener('change', () => { batter.value = batterSelect.value; });
+document.getElementById('bowler-select').addEventListener('change', () => { bowler.value = bowlerSelect.value; });
+document.getElementById('season-select').addEventListener('change', () => { season.value = seasonSelect.value; });
+document.getElementById('analysis-select').addEventListener('change', () => { analysis.value = analysisSelect.value; });
+
+// Subscribe to signals for reactive UI updates
+effect(() => { updateUI(); });
+
+// Initial render
+updateUI();
+
+// Initialize app
+mounted();
