@@ -1,5 +1,7 @@
 # IPL Matchup Lab — Architecture Proposal (v2: Local-First)
 
+> **Superseded (2026-12-13):** This document describes the retired browser-side query-engine design. It has been superseded by the precomputed-data rebuild (`.kilo/plans/1797156606336-precomputed-data-and-ui-redesign.md`): build-time aggregation into JSON shards via `scripts/build-data.mjs`, with no runtime database engine in the browser. Kept for history — do not implement from this document. See `README.md` for the current architecture.
+
 **Project slug:** `ipl-matchup-lab`
 **Phase:** Architecture → awaiting human sign-off
 **Owner / Role:** ProductLab-Architect

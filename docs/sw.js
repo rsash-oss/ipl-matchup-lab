@@ -1,94 +1,94 @@
-// Service Worker for IPL Matchup Lab (Option A)
-// Caches static assets and DuckDB WASM bundle for offline-first loading
+// Service Worker for IPL Matchup Lab (precomputed-data architecture).
+// Precaches the app shell + players.json; data shards are
+// stale-while-revalidate. No remote-dataset or query-engine handling.
 
-const CACHE_NAME = 'ipl-matchup-lab-v3';
-const STATIC_ASSETS = [
-  '/',
-  '/index.html',
-  '/app.js',
+const CACHE_NAME = 'ipl-matchup-lab-v5';
+
+const SHELL_ASSETS = [
+  './',
+  './index.html',
+  './app.js',
+  './data-client.js',
+  './format.js',
+  './styles.css',
+  './sw.js',
+  './data/manifest.json',
+  './data/players.json',
 ];
 
-// NET-01: CDN assets cached for offline resilience
-const CDN_ASSETS = [
-  'https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css',
-  'https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js',
-  'https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js',
-  'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm',
-];
-
-const ALL_ASSETS = [...STATIC_ASSETS, ...CDN_ASSETS];
+const NETWORK_FIRST_PATHS = new Set(['/index.html', '/app.js', '/data-client.js', '/format.js']);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ALL_ASSETS).catch((err) => {
-        console.warn('[SW] Some CDN assets failed to cache:', err);
-        // Continue even if some assets fail
-      });
-    })
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => Promise.allSettled(SHELL_ASSETS.map((url) => cache.add(url))))
   );
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys
-          .filter((key) => key !== CACHE_NAME)
-          .map((key) => caches.delete(key))
-      );
-    })
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
+    )
   );
   self.clients.claim();
 });
 
+function putInCache(request, response) {
+  const clone = response.clone();
+  caches.open(CACHE_NAME).then((cache) => cache.put(request, clone)).catch(() => {});
+}
+
 self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
+  const { request } = event;
+  if (request.method !== 'GET') return;
 
-  // Network-first for Parquet endpoint (freshness is critical)
-  if (url.hostname === 'api.tigzig.com') {
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return;
+  }
+  // Cross-origin (e.g. Chart.js CDN): plain network, no SW handling.
+  if (url.origin !== self.location.origin) return;
+
+  // Data shards: stale-while-revalidate.
+  if (url.pathname.includes('/data/')) {
     event.respondWith(
-      fetch(event.request).catch(() => {
-        // If network fails, we can't serve stale Parquet data
-        // Return error response that app will handle
-        return new Response('Network unavailable', { status: 503 });
+      caches.match(request).then((cached) => {
+        const network = fetch(request)
+          .then((response) => {
+            if (response.ok) putInCache(request, response);
+            return response;
+          })
+          .catch(() => cached);
+        return cached || network;
       })
     );
     return;
   }
 
-  // NETWORK-FIRST for app.js (always fetch fresh code, fallback to cache)
-  if (url.pathname === '/app.js') {
+  // Code assets: network-first so deploys land immediately, cache offline.
+  if (NETWORK_FIRST_PATHS.has(url.pathname) || url.pathname.endsWith('/')) {
     event.respondWith(
-      fetch(event.request).then((response) => {
-        if (response.ok) {
-          const responseClone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseClone);
-          });
-        }
-        return response;
-      }).catch(() => {
-        // Fallback to cached version if network is unavailable
-        return caches.match(event.request);
-      })
+      fetch(request)
+        .then((response) => {
+          if (response.ok) putInCache(request, response);
+          return response;
+        })
+        .catch(() => caches.match(request))
     );
     return;
   }
 
-  // Cache-first for static assets and CDN resources
+  // Everything else same-origin: cache-first, then network.
   event.respondWith(
-    caches.match(event.request).then((cached) => {
+    caches.match(request).then((cached) => {
       if (cached) return cached;
-      return fetch(event.request).then((response) => {
-        // Cache successful responses
-        if (response.ok) {
-          const responseClone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseClone);
-          });
-        }
+      return fetch(request).then((response) => {
+        if (response.ok) putInCache(request, response);
         return response;
       });
     })

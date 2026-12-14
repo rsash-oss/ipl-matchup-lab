@@ -1,0 +1,34 @@
+name: Refresh precomputed data
+
+on:
+  schedule:
+    # Upstream refreshes twice daily; ETag-skip keeps unchanged runs cheap.
+    - cron: "30 1,13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build:data
+      - run: npm run sync:docs
+      - name: Commit refreshed shards if changed
+        run: |
+          if git diff --quiet -- public/data docs; then
+            echo "No data changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/data docs
+          git commit -m "chore(data): refresh precomputed shards [skip ci]"
+          git push

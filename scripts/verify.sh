@@ -5,14 +5,27 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "[verify] syntax checks"
-node --check index.js
+node --check server.js
 node --check public/app.js
+node --check public/data-client.js
+node --check public/format.js
+node --check scripts/build-data.mjs
+node --check scripts/sql.mjs
+node --check scripts/sync-docs.mjs
 for test_file in tests/*.js; do
   node --check "$test_file"
 done
 
 echo "[verify] dependency lockfile present"
 test -f package-lock.json
+
+echo "[verify] docs/ generated from public/ (diff must be empty)"
+if [ -d docs ]; then
+  diff -rq public docs >/dev/null || { echo "[verify] docs/ out of sync with public/ (run npm run sync:docs)" >&2; exit 1; }
+else
+  echo "[verify] docs/ missing (run npm run sync:docs)" >&2
+  exit 1
+fi
 
 echo "[verify] unit + smoke tests"
 npm test

@@ -5,10 +5,14 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "sync:docs": "node scripts/sync-docs.mjs",
+    "build:data": "node scripts/build-data.mjs"
   },
   "engines": {
     "node": ">=20"
   },
-  "dependencies": {}
+  "devDependencies": {
+    "@duckdb/node-api": "2.0.1-r.1"
+  }
 }

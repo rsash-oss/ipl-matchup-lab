@@ -1,51 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { join, resolve, extname, sep } from 'node:path';
-
-// Copy of server.js logic for testing
-const PUBLIC_DIR = join(process.cwd(), 'public');
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-};
-
-function createTestServer() {
-  return createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host}`);
-
-    // Security: path traversal guard
-    let path = decodeURIComponent(url.pathname);
-    if (path.includes('\0') || path.includes('..')) {
-      res.writeHead(403);
-      return res.end('Forbidden');
-    }
-    path = path === '/' ? '/index.html' : path;
-    const filePath = resolve(PUBLIC_DIR, '.' + path);
-    if (!filePath.startsWith(PUBLIC_DIR + sep)) {
-      res.writeHead(403);
-      return res.end('Forbidden');
-    }
-
-    try {
-      const data = await readFile(filePath);
-      const contentType = MIME_TYPES[extname(filePath)] || 'application/octet-stream';
-      res.writeHead(200, { 'content-type': contentType });
-      res.end(data);
-    } catch {
-      res.writeHead(404);
-      res.end('Not found');
-    }
-  });
-}
+import { createServer } from '../server.js';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 
 function request(server, path, options) {
   const { port } = server.address();
@@ -53,18 +10,32 @@ function request(server, path, options) {
 }
 
 test('static server: serves index.html', async (t) => {
-  const server = createTestServer();
+  const server = createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
   const index = await request(server, '/');
   assert.equal(index.status, 200);
   assert.match(index.headers.get('content-type'), /text\/html/);
-  assert.match(await index.text(), /IPL Matchup Lab/);
+  const body = await index.text();
+  assert.match(body, /^<!doctype html>/);
+  assert.match(body, /<title>IPL Matchup Lab<\/title>/);
+  assert.match(body, /IPL Matchup Lab/);
+  assert.match(body, /id="app"/);
+});
+
+test('static server: POST / returns 405', async (t) => {
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const res = await request(server, '/', { method: 'POST' });
+  assert.equal(res.status, 405);
+  assert.match(res.headers.get('allow'), /GET, HEAD/);
 });
 
 test('static server: path traversal guard blocks ..', async (t) => {
-  const server = createTestServer();
+  const server = createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
@@ -74,7 +45,7 @@ test('static server: path traversal guard blocks ..', async (t) => {
 });
 
 test('static server: null byte in path blocked', async (t) => {
-  const server = createTestServer();
+  const server = createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
@@ -83,7 +54,7 @@ test('static server: null byte in path blocked', async (t) => {
 });
 
 test('static server: returns 404 for missing files', async (t) => {
-  const server = createTestServer();
+  const server = createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
@@ -92,7 +63,7 @@ test('static server: returns 404 for missing files', async (t) => {
 });
 
 test('static server: serves app.js with correct MIME type', async (t) => {
-  const server = createTestServer();
+  const server = createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
@@ -102,11 +73,65 @@ test('static server: serves app.js with correct MIME type', async (t) => {
 });
 
 test('static server: serves sw.js with correct MIME type', async (t) => {
-  const server = createTestServer();
+  const server = createServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
   const sw = await request(server, '/sw.js');
   assert.equal(sw.status, 200);
   assert.match(sw.headers.get('content-type'), /text\/javascript/);
+});
+
+test('static server: serves data shards as JSON', async (t) => {
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const players = await request(server, '/data/players.json');
+  assert.equal(players.status, 200);
+  assert.match(players.headers.get('content-type'), /application\/json/);
+  const parsed = JSON.parse(await players.text());
+  assert.ok(Array.isArray(parsed.batters) && parsed.batters.length > 0);
+  assert.ok(Array.isArray(parsed.bowlers) && parsed.bowlers.length > 0);
+
+  const manifest = await request(server, '/data/manifest.json');
+  assert.equal(manifest.status, 200);
+  assert.match(manifest.headers.get('content-type'), /application\/json/);
+});
+
+test('static server: CSP no longer allows remote dataset or workers', async (t) => {
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const res = await request(server, '/');
+  const csp = res.headers.get('content-security-policy') || '';
+  assert.doesNotMatch(csp, /api\.tigzig\.com/);
+  assert.doesNotMatch(csp, /worker-src/);
+  await res.text();
+});
+
+// Smoke: index.html loads app.js as a module; no legacy runtime strings in public/.
+test('smoke: module script present; no duckdb/petite-vue/$store strings in public/', async () => {
+  const indexHtml = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.match(indexHtml, /<script\s+type="module"\s+src="app\.js"\s*>/);
+  assert.doesNotMatch(indexHtml, /petite-vue/i);
+
+  const publicDir = new URL('../public', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const files = [];
+  async function walk(dir) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) await walk(full);
+      else files.push(full);
+    }
+  }
+  await walk(publicDir);
+  assert.ok(files.length > 0);
+  for (const file of files) {
+    const content = await readFile(file, 'utf8');
+    assert.doesNotMatch(content, /duckdb/i, `${file} must not reference duckdb`);
+    assert.doesNotMatch(content, /petite-vue/i, `${file} must not reference petite-vue`);
+    assert.doesNotMatch(content, /\$store/, `${file} must not reference $store`);
+  }
 });

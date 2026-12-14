@@ -1,16 +1,21 @@
 # Project: ipl-matchup-lab
 
 ## Objectives
-A lightweight Node.js single-page web app that queries the live TigZig Open Cricket Database API (ball_by_ball_ipl table via DuckDB SQL endpoint https://db-mcp.tigzig.com/api/v1/sql or TigZig REST SQL endpoint, no API key required) using aggregated GROUP BY SQL queries to analyze IPL Batter vs. Bowler head-to-head stats, Powerplay/Middle/Death over splits, and season-by-season trends with an in-memory TTL cache and max-2-concurrency limiter.
+A lightweight, no-build-step single-page web app for IPL ball-by-ball analytics. The browser loads DuckDB-WASM and queries the TigZig `ball_by_ball_ipl.parquet` file directly over HTTPS (Range requests, CORS), answering five analyses client-side (Batter vs Bowler, Phase Splits, Season Trends, Batter vs Team, Bowler vs Team) with tables + Chart.js charts. A Node static server (`server.js`) serves the files locally; `docs/` serves GitHub Pages. No backend API, no database server, no API key.
 
 ## Current Phase
-Phase 1 — Architecture & Human Sign-Off
+Released — Option A (DuckDB-WASM, Petite-Vue frontend).
 
 ## Tech Stack
-- *Pending Architecture Proposal & Human Sign-Off*
+- DuckDB-WASM `@1.29.0` (MVP bundle, jsDelivr CDN)
+- Petite-Vue `0.4.1` (jsDelivr CDN)
+- Pico.css `2` (jsDelivr CDN)
+- Chart.js `4.4.3` (jsDelivr CDN)
+- Node `http` static server (`server.js`)
+- `node:test` test runner
 
 ## Repository URL
-- *Pending Build Phase*
+https://github.com/rsash-oss/ipl-matchup-lab
 
 ## Open Blockers
-- Awaiting human approval of the architecture proposal.
+None.
